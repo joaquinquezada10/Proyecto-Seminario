@@ -5,6 +5,8 @@ import re
 import tkinter as tk
 from tkinter import filedialog
 import cv2
+import numpy as np
+from PIL import Image, ImageOps
 import easyocr
 from ultralytics import YOLO
 
@@ -22,21 +24,65 @@ lector = easyocr.Reader(
 )
 
 
-def formatear_patente(texto: str) -> str:
-    """
-    Formatea patentes chilenas segun su tipo:
-    - Moderna (4 letras + 2 numeros): 'PTKX93' -> 'PT KX-93'
-    - Antigua (2 letras + 4 numeros): 'BB1000' -> 'BB 10-00'
-    """
-    limpio = re.sub(r"[^A-Z0-9]", "", texto.upper().strip())
-    if len(limpio) == 6:
-        # Moderna: 4 letras + 2 numeros
-        if limpio[:4].isalpha() and limpio[4:].isdigit():
-            return f"{limpio[:2]} {limpio[2:4]}-{limpio[4:]}"
-        # Antigua: 2 letras + 4 numeros
-        if limpio[:2].isalpha() and limpio[2:].isdigit():
-            return f"{limpio[:2]} {limpio[2:4]}-{limpio[4:]}"
-    return limpio
+FORMATOS = {4: "MODERNA", 2: "ANTIGUA"}
+NUMERO_A_LETRA = str.maketrans("0123568", "OIZBSGB")
+LETRA_A_NUMERO = str.maketrans("ODQCILTZSBG", "00001112586")
+CONFIANZA_MINIMA = 0.75
+PALABRAS_RUIDO = {"CHILE", "WILE", "CHLE", "CHI", "ILE", "CHIL", "HILE", "CHALE", "CHXLE", "CHLLE"}
+
+
+def cargar_foto(ruta):
+    ruta = Path(ruta)
+    if ruta.suffix.lower() != ".heic":
+        return cv2.imread(str(ruta))
+
+    try:
+        from pillow_heif import register_heif_opener
+    except ImportError:
+        print("Para abrir fotos HEIC, instala las librerias de requirements.txt.")
+        return None
+
+    register_heif_opener(thumbnails=False)
+    try:
+        with Image.open(ruta) as imagen:
+            rgb = ImageOps.exif_transpose(imagen).convert("RGB")
+            return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+    except (OSError, ValueError):
+        return None
+
+
+def formatear_patente(patente):
+    return f"{patente[:2]} {patente[2:4]}-{patente[4:]}"
+
+
+def interpretar_lectura(texto):
+    # Quitar separadores y ruido conocido. Un remache puede aparecer entre bloques.
+    bloques = re.findall(r"[A-Z0-9]+", texto.upper())
+    limpio = "".join(bloque for bloque in bloques if bloque not in PALABRAS_RUIDO)
+    for palabra in ("CHILE", "CHLE", "WILE", "CHIL", "HILE", "CHALE", "CHXLE", "CHLLE"):
+        if len(limpio) >= 6 + len(palabra) and limpio.endswith(palabra):
+            limpio = limpio[:-len(palabra)]
+            break
+
+    candidatas = []
+    for letras, tipo in FORMATOS.items():
+        candidata = limpio
+        if len(candidata) == 7 and candidata[letras] in "0OQD":
+            candidata = candidata[:letras] + candidata[letras + 1:]
+        if len(candidata) != 6:
+            continue
+        prefijo, sufijo = candidata[:letras], candidata[letras:]
+        if prefijo.isalpha() and sufijo.isdigit():
+            return candidata, tipo, True
+
+        corregida = prefijo.translate(NUMERO_A_LETRA) + sufijo.translate(LETRA_A_NUMERO)
+        cambios = sum(a != b for a, b in zip(candidata, corregida))
+        if cambios == 1 and corregida[:letras].isalpha() and corregida[letras:].isdigit():
+            candidatas.append((corregida, tipo, False))
+
+    if len(candidatas) == 1:
+        return candidatas[0]
+    return "", "", False
 
 
 def preprocesar_imagen(imagen):
@@ -47,12 +93,12 @@ def preprocesar_imagen(imagen):
         return None
 
     alto, ancho = imagen.shape[:2]
-    escala = max(2.0, 180 / float(alto))
+    escala = min(max(2.0, 180 / alto), 480 / alto, 1000 / ancho)
 
     imagen = cv2.resize(
         imagen,
-        (int(ancho * escala), int(alto * escala)),
-        interpolation=cv2.INTER_CUBIC
+        (max(1, int(ancho * escala)), max(1, int(alto * escala))),
+        interpolation=cv2.INTER_AREA if escala < 1 else cv2.INTER_CUBIC
     )
 
     if len(imagen.shape) == 3:
@@ -93,14 +139,10 @@ def generar_variantes_ocr(imagen):
 
     # Variante 5: imagen CLAHE con realce de nitidez (unsharp mask)
     # Ayuda a distinguir caracteres con trazos finos como W vs H
-    import numpy as np
     suavizado_gs = cv2.GaussianBlur(mejorada, (0, 0), 2.0)
     nitida = cv2.addWeighted(mejorada, 1.8, suavizado_gs, -0.8, 0)
 
-    return [mejorada, otsu, otsu_invertida, adaptativa, nitida]
-
-
-PALABRAS_RUIDO = {"CHILE", "WILE", "CHLE", "CHI", "ILE", "CHIL", "HILE"}
+    return [mejorada, otsu, nitida, adaptativa, otsu_invertida]
 
 
 def _obtener_lecturas_linea(salida_ocr, alto_img=None):
@@ -117,9 +159,10 @@ def _obtener_lecturas_linea(salida_ocr, alto_img=None):
             continue
 
         bbox, texto_item, confianza = item
-        texto_item = re.sub(r"[^A-Z0-9]", "", str(texto_item).upper())
+        texto_item = str(texto_item).strip()
+        limpio = re.sub(r"[^A-Z0-9]", "", texto_item.upper())
 
-        if not texto_item or texto_item in PALABRAS_RUIDO:
+        if not limpio or limpio in PALABRAS_RUIDO:
             continue
 
         try:
@@ -171,7 +214,7 @@ def _obtener_lecturas_linea(salida_ocr, alto_img=None):
 
     for linea in lineas:
         linea.sort(key=lambda d: d["x"])
-        texto = "".join(d["texto"] for d in linea)
+        texto = " ".join(d["texto"] for d in linea)
         confianza = sum(d["confianza"] for d in linea) / len(linea)
 
         if texto:
@@ -181,79 +224,69 @@ def _obtener_lecturas_linea(salida_ocr, alto_img=None):
 
 
 def leer_patente(imagen):
-    """
-    Prueba varias versiones del recorte y selecciona la lectura mas confiable.
-    Descarta ruido inferior (palabra CHILE) y prioriza formatos validos de patente chilena.
-    """
-    if imagen is None or imagen.size == 0:
-        return "", 0.0
+    # Cada variante aporta como maximo un voto. Las dos primeras suelen bastar.
+    lecturas = {}
+    texto_original = ""
+    confianza_original = 0
 
-    variantes = generar_variantes_ocr(imagen)
-    candidatos = []
-
-    for variante in variantes:
-        salida_ocr = lector.readtext(
+    for variante in generar_variantes_ocr(imagen):
+        salida = lector.readtext(
             variante,
             allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
             detail=1,
             paragraph=False
         )
 
-        for texto, confianza in _obtener_lecturas_linea(salida_ocr, alto_img=variante.shape[0]):
-            if confianza < 0.20:
+        mejor = None
+        for texto, confianza in _obtener_lecturas_linea(salida, variante.shape[0]):
+            if confianza > confianza_original:
+                texto_original, confianza_original = texto, confianza
+            if confianza < 0.35:
                 continue
-            candidatos.append((texto, confianza))
 
-    if not candidatos:
-        return "", 0.0
+            patente, tipo, directa = interpretar_lectura(texto)
+            if patente and (mejor is None or (directa, confianza) > (mejor[4], mejor[1])):
+                mejor = (texto, confianza, patente, tipo, directa)
 
-    # Agrupar lecturas repetidas en distintas variantes
-    conteo = {}
-    for texto, confianza in candidatos:
-        conteo.setdefault(texto, []).append(confianza)
+        if mejor is None:
+            continue
 
-    resultados = []
-    for texto, confs in conteo.items():
-        conf_max = max(confs)
-        conf_avg = sum(confs) / len(confs)
-        conf_base = conf_max * 0.7 + conf_avg * 0.3
-        apoyo = min(len(confs) - 1, 3) * 0.05
+        texto, confianza, patente, tipo, directa = mejor
+        if patente not in lecturas:
+            lecturas[patente] = {
+                "patente": patente, "tipo": tipo, "texto_ocr": texto,
+                "confianza": confianza, "votos": 0, "directa": False
+            }
+        datos = lecturas[patente]
+        datos["votos"] += 1
+        datos["directa"] = datos["directa"] or directa
+        if confianza > datos["confianza"]:
+            datos["texto_ocr"], datos["confianza"] = texto, confianza
 
-        puntaje_final = conf_base + apoyo
+        if len(lecturas) == 1 and datos["votos"] >= 2 and datos["directa"] and datos["confianza"] >= CONFIANZA_MINIMA:
+            break
 
-        # --- Bonificacion basada en validez de formato ---
-        # Verificar si el texto (o derivado quitando remache) forma una patente valida
-        def _es_formato_valido_ocr(t):
-            import re as _re
-            if len(t) == 6:
-                return bool(_re.match(r'^[A-Z]{4}[0-9]{2}$', t) or _re.match(r'^[A-Z]{2}[0-9]{4}$', t))
-            return False
+    if not lecturas:
+        tiene_formato_dudoso = len(re.sub(r"[^A-Z0-9]", "", texto_original.upper())) >= 6
+        estado = "REVISAR" if tiene_formato_dudoso and confianza_original >= 0.35 else "ILEGIBLE"
+        return {
+            "patente": "", "tipo": "", "texto_ocr": texto_original,
+            "confianza": confianza_original, "estado": estado,
+            "motivo": "El OCR no entrego una patente completa y valida"
+        }
 
-        if len(texto) == 6:
-            if _es_formato_valido_ocr(texto):
-                # Formato valido sin correccion: bonificacion maxima
-                puntaje_final += 0.30
-            else:
-                # 6 chars pero formato incorrecto: bonificacion reducida
-                puntaje_final += 0.08
-        elif len(texto) == 7:
-            # Verificar si quitando posible remache se obtiene formato valido
-            candidato_mod = texto[:4] + texto[5:] if texto[4] in ("0", "O", "Q", "D") else None
-            candidato_ant = texto[:2] + texto[3:] if texto[2] in ("0", "O", "Q", "D") else None
-            if (candidato_mod and _es_formato_valido_ocr(candidato_mod)) or \
-               (candidato_ant and _es_formato_valido_ocr(candidato_ant)):
-                # 7 chars con remache que produce formato valido
-                puntaje_final += 0.26
-            else:
-                puntaje_final += 0.05
-        elif len(texto) < 6:
-            # Penalizar lecturas truncadas/incompletas
-            puntaje_final -= 0.30
+    datos = max(lecturas.values(), key=lambda item: (item["votos"], item["directa"], item["confianza"]))
+    motivo = ""
+    if len(lecturas) > 1:
+        motivo = "Las variantes de OCR discrepan"
+    elif not datos["directa"]:
+        motivo = "La lectura necesita corregir un caracter"
+    elif datos["votos"] < 2 or datos["confianza"] < CONFIANZA_MINIMA:
+        motivo = "La lectura tiene poco respaldo o confianza"
 
-        resultados.append((puntaje_final, texto, conf_max))
-
-    mejor = max(resultados, key=lambda item: item[0])
-    return mejor[1], mejor[2]
+    datos["estado"] = "REVISAR" if motivo else "LEIDA"
+    datos["motivo"] = motivo
+    return datos
 
 
 def probar_con_foto():
@@ -273,7 +306,7 @@ def probar_con_foto():
             parent=ventana,
             title="Selecciona una foto de un auto para probar el lector",
             filetypes=[
-                ("Imagenes", "*.jpg *.jpeg *.png *.bmp *.webp"),
+                ("Imagenes", "*.jpg *.jpeg *.png *.bmp *.webp *.heic"),
                 ("Todos los archivos", "*.*")
             ]
         )
@@ -285,7 +318,7 @@ def probar_con_foto():
         return
 
     print(f"\nArchivo seleccionado: {archivo}")
-    imagen = cv2.imread(archivo)
+    imagen = cargar_foto(archivo)
     if imagen is None:
         print("Error: No se pudo cargar la imagen seleccionada.")
         return
@@ -311,7 +344,9 @@ def probar_con_foto():
     if len(cajas_xyxy) == 0:
         print("\nYOLO no detecto patentes con umbral conf=0.25.")
         print("Intentando leer la imagen completa por si era un recorte directo...")
-        texto, conf = leer_patente(imagen)
+        lectura = leer_patente(imagen)
+        texto = lectura["patente"]
+        conf = lectura["confianza"]
         if texto:
             texto_formato = formatear_patente(texto)
             print(f"-> Patente leida: {texto_formato} (Confianza OCR: {conf * 100:.1f}%)")
@@ -329,7 +364,9 @@ def probar_con_foto():
             x2, y2 = min(ancho_img, x2), min(alto_img, y2)
 
             recorte = imagen[y1:y2, x1:x2]
-            texto, conf_ocr = leer_patente(recorte)
+            lectura = leer_patente(recorte)
+            texto = lectura["patente"]
+            conf_ocr = lectura["confianza"]
 
             print(f"\n--- Patente #{i} ---")
             print(f"Coordenadas: ({x1}, {y1}) a ({x2}, {y2})")
@@ -359,7 +396,10 @@ def probar_con_foto():
     # Guardar copia con las anotaciones en runs/pruebas
     carpeta_runs = CARPETA / "runs" / "pruebas"
     carpeta_runs.mkdir(parents=True, exist_ok=True)
-    ruta_guardado = carpeta_runs / f"resultado_{Path(archivo).name}"
+    nombre = Path(archivo).name
+    if Path(archivo).suffix.lower() == ".heic":
+        nombre += ".png"
+    ruta_guardado = carpeta_runs / f"resultado_{nombre}"
     cv2.imwrite(str(ruta_guardado), imagen_anotada)
     print(f"\nResultado guardado en: {ruta_guardado}")
 

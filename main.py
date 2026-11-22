@@ -1,207 +1,73 @@
-# Detecta patentes en fotos o videos, lee sus caracteres y verifica autorizacion.
+# Detecta patentes en fotos, lee sus caracteres y verifica autorizacion.
 
 import csv
 from datetime import datetime
-import math
 from pathlib import Path
-import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
-from lector import leer_patente
-from registro import verificar_patente
+from lector import cargar_foto, formatear_patente, leer_patente
+from registro import cargar_registro, verificar_patente
 
 CARPETA_PROYECTO = Path(__file__).resolve().parent
 RUTA_MODELO = CARPETA_PROYECTO / "modelos" / "best.pt"
 CARPETA_VEHICULOS = CARPETA_PROYECTO / "Registro de vehiculos"
-CARPETA_SALIDAS = CARPETA_PROYECTO / "runs" / "control_accesos"
+CARPETA_SALIDAS = CARPETA_VEHICULOS / "Resultados"
 RUTA_LOG_ACCESOS = CARPETA_SALIDAS / "registro_accesos.csv"
 
-EXTENSIONES_FOTOS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-EXTENSIONES_VIDEOS = {".mp4", ".avi", ".mov", ".mkv", ".m4v"}
+EXTENSIONES_FOTOS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic"}
 
 
-def extraer_y_validar_patente_chilena(texto: str) -> Tuple[str, str, str, bool]:
-    """
-    Evalua el texto segun los dos formatos oficiales de patentes chilenas:
-    1. Moderna (2007 a la fecha): 4 letras + 2 numeros (ej: PTKX93 -> 'PT KX-93')
-    2. Antigua (1985 a 2007): 2 letras + 4 numeros (ej: BB1000 -> 'BB 10-00')
-
-    Corrige anomalías comunes de OCR:
-    - Remache circular central ('0' u 'O' leido entre bloques).
-    - Confusiones posicionales (letras en posiciones numericas y viceversa).
-    - Palabras de ruido residuales (CHILE, WILE).
-
-    Retorna: (patente_limpia, patente_formato, tipo_formato, es_valida)
-             tipo_formato: 'MODERNA', 'ANTIGUA', o ''
-    """
-    raw = re.sub(r"[^A-Z0-9]", "", texto.upper().strip())
-    raw = raw.replace("CHILE", "").replace("WILE", "").replace("CHLE", "")
-
-    mapa_num_a_letra = {"0": "O", "1": "I", "2": "Z", "3": "B", "5": "S", "6": "G", "8": "B"}
-    mapa_letra_a_num = {
-        "O": "0", "D": "0", "Q": "0", "C": "0",
-        "I": "1", "L": "1", "T": "1",
-        "Z": "2", "S": "5", "B": "8", "G": "6"
-    }
-
-    candidatos = []          # (texto, es_original) donde es_original=True si viene del raw sin expansion
-    if len(raw) == 6:
-        candidatos.append((raw, True))
-    elif len(raw) == 7:
-        # Remache central entre letras y numeros en patente moderna
-        if raw[4] in ("0", "O", "Q", "D"):
-            candidatos.append((raw[:4] + raw[5:], True))
-        # Remache central en patente antigua
-        if raw[2] in ("0", "O", "Q", "D"):
-            candidatos.append((raw[:2] + raw[3:], True))
-        candidatos.append((raw[:6], True))
-        candidatos.append((raw[1:], True))
-    elif len(raw) > 7:
-        # Extraer posibles subsecuencias de 6 caracteres
-        for i in range(len(raw) - 5):
-            candidatos.append((raw[i:i + 6], True))
-    else:
-        return raw, raw, "", False
-
-    # Expandir candidatos con confusiones visuales de alta ambiguedad (W/H/M, V/U, etc.)
-    # Esto genera variantes adicionales para letras que el OCR confunde con alta frecuencia.
-    # Estos candidatos tienen menor prioridad que los derivados directamente del raw.
-    CONFUSIONES_LETRAS = {
-        "H": ["W", "M"],
-        "W": ["H", "M"],
-        "M": ["W", "H"],
-        "V": ["U", "W"],
-        "U": ["V", "O"],
-        "N": ["H", "M"],
-    }
-
-    vistos = {c for c, _ in candidatos}
-    for cand, _ in list(candidatos):
-        for pos in range(min(4, len(cand))):  # Solo posiciones de letras (Moderna: 0-3)
-            c = cand[pos]
-            if c in CONFUSIONES_LETRAS:
-                for sustitucion in CONFUSIONES_LETRAS[c]:
-                    nueva = cand[:pos] + sustitucion + cand[pos + 1:]
-                    if nueva not in vistos:
-                        vistos.add(nueva)
-                        candidatos.append((nueva, False))  # es_original=False
-
-    mejores = []
-    for cand, es_original in candidatos:
-        # 1. Probar hipotesis Formato Moderno (4 letras + 2 numeros)
-        chars_mod = list(cand)
-        score_mod = 0
-        for i in range(4):
-            if chars_mod[i].isalpha():
-                score_mod += 1
-            elif chars_mod[i] in mapa_num_a_letra:
-                chars_mod[i] = mapa_num_a_letra[chars_mod[i]]
-        for i in range(4, 6):
-            if chars_mod[i].isdigit():
-                score_mod += 1
-            elif chars_mod[i] in mapa_letra_a_num:
-                chars_mod[i] = mapa_letra_a_num[chars_mod[i]]
-        cand_mod = "".join(chars_mod)
-        if re.match(r"^[A-Z]{4}[0-9]{2}$", cand_mod):
-            formato_mod = f"{cand_mod[:2]} {cand_mod[2:4]}-{cand_mod[4:]}"
-            # es_original como desempate: candidatos originales tienen prioridad sobre expandidos
-            mejores.append((score_mod, int(es_original), cand_mod, formato_mod, "MODERNA"))
-
-        # 2. Probar hipotesis Formato Antiguo (2 letras + 4 numeros)
-        chars_ant = list(cand)
-        score_ant = 0
-        for i in range(2):
-            if chars_ant[i].isalpha():
-                score_ant += 1
-            elif chars_ant[i] in mapa_num_a_letra:
-                chars_ant[i] = mapa_num_a_letra[chars_ant[i]]
-        for i in range(2, 6):
-            if chars_ant[i].isdigit():
-                score_ant += 1
-            elif chars_ant[i] in mapa_letra_a_num:
-                chars_ant[i] = mapa_letra_a_num[chars_ant[i]]
-        cand_ant = "".join(chars_ant)
-        if re.match(r"^[A-Z]{2}[0-9]{4}$", cand_ant):
-            formato_ant = f"{cand_ant[:2]} {cand_ant[2:4]}-{cand_ant[4:]}"
-            mejores.append((score_ant, int(es_original), cand_ant, formato_ant, "ANTIGUA"))
-
-    if mejores:
-        # Seleccionar por: (1) mayor score nativo, (2) si coincide con el CSV de autorizados,
-        # (3) si es candidato original (no expandido por confusiones).
-        # Esto permite que una confusion OCR (ej: H leido en vez de W) sea corregida
-        # cuando la patente con W esta registrada en el CSV.
-        from registro import cargar_registro
-        registro_csv = cargar_registro()
-
-        def _clave_seleccion(item):
-            score, es_orig, limpia, _, _ = item
-            en_registro = 1 if limpia in registro_csv else 0
-            return (score, en_registro, es_orig)
-
-        mejores.sort(key=_clave_seleccion, reverse=True)
-        _, _, limpia, formato, tipo = mejores[0]
-        return limpia, formato, tipo, True
-
-    formato_fallback = f"{raw[:2]} {raw[2:4]}-{raw[4:]}" if len(raw) == 6 else raw
-    return raw, formato_fallback, "", False
+# None revisa toda la imagen. Para una camara fija se puede indicar
+# (izquierda, arriba, derecha, abajo) como fracciones entre 0 y 1.
+ZONA_ACCESO: tuple[float, float, float, float] | None = None
+COLUMNAS_LOG = [
+    "Corrida", "Fecha", "Hora", "Archivo", "Texto_OCR",
+    "Patente_Detectada", "Patente_Registrada", "Conductor", "Tipo_Patente",
+    "Estado", "Coincidencia", "Confianza_YOLO", "Confianza_OCR", "Motivo"
+]
 
 
-def registrar_evento_acceso(
-    archivo_origen: str,
-    patente_detectada: str,
-    patente_registrada: str,
-    conductor: str,
-    tipo_patente: str,
-    estado: str,
-    coincidencia: str
-) -> None:
-    """
-    Guarda un registro de cada vehiculo detectado en un archivo CSV de auditoria.
-    Evita duplicar filas con la misma combinacion (Archivo, Patente_Detectada).
-    """
+def guardar_bitacora(corrida, filas):
     CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    existe = RUTA_LOG_ACCESOS.is_file()
+    temporal = RUTA_LOG_ACCESOS.with_name(f"registro_accesos_{corrida}.tmp")
 
-    # Prevenir duplicados: si ya existe una fila con el mismo archivo y patente, no registrar
-    if existe:
-        try:
-            with open(RUTA_LOG_ACCESOS, mode="r", encoding="utf-8-sig") as f:
-                lector_csv = csv.DictReader(f)
-                for fila in lector_csv:
-                    if (fila.get("Archivo", "") == archivo_origen and
-                            fila.get("Patente_Detectada", "") == patente_detectada):
-                        return  # Entrada duplicada, no registrar
-        except Exception:
-            pass  # Si hay error al leer, registrar igualmente para no perder datos
+    # Reemplazar el CSV completo cuando la nueva bitacora ya esta escrita.
+    try:
+        with temporal.open("w", encoding="utf-8-sig", newline="") as archivo:
+            escritor = csv.DictWriter(archivo, fieldnames=COLUMNAS_LOG)
+            escritor.writeheader()
+            for fila in filas:
+                fila["Corrida"] = corrida
+                escritor.writerow(fila)
+        temporal.replace(RUTA_LOG_ACCESOS)
+    finally:
+        if temporal.exists():
+            temporal.unlink()
 
+
+def fila_bitacora(nombre, resultado):
     ahora = datetime.now()
     fila = {
         "Fecha": ahora.strftime("%Y-%m-%d"),
         "Hora": ahora.strftime("%H:%M:%S"),
-        "Archivo": archivo_origen,
-        "Patente_Detectada": patente_detectada,
-        "Patente_Registrada": patente_registrada,
-        "Conductor": conductor,
-        "Tipo_Patente": tipo_patente,
-        "Estado": estado,
-        "Coincidencia": coincidencia
+        "Archivo": nombre,
+        "Texto_OCR": resultado.get("texto_ocr", ""),
+        "Patente_Detectada": resultado.get("patente_detectada", ""),
+        "Patente_Registrada": resultado.get("patente_registrada", ""),
+        "Conductor": resultado.get("conductor", ""),
+        "Tipo_Patente": resultado.get("tipo_patente", ""),
+        "Estado": resultado["estado"],
+        "Coincidencia": resultado.get("coincidencia", ""),
+        "Motivo": resultado.get("motivo", "")
     }
-
-    with open(RUTA_LOG_ACCESOS, mode="a", encoding="utf-8-sig", newline="") as f:
-        escritor = csv.DictWriter(
-            f,
-            fieldnames=[
-                "Fecha", "Hora", "Archivo", "Patente_Detectada",
-                "Patente_Registrada", "Conductor", "Tipo_Patente",
-                "Estado", "Coincidencia"
-            ]
-        )
-        if not existe:
-            escritor.writeheader()
-        escritor.writerow(fila)
+    for columna, campo in [("Confianza_YOLO", "confianza_yolo"), ("Confianza_OCR", "confianza_ocr")]:
+        confianza = resultado.get(campo)
+        fila[columna] = "" if confianza is None else f"{confianza:.3f}".replace(".", ",")
+    return fila
 
 
 def filtrar_y_unificar_cajas(
@@ -243,7 +109,7 @@ def filtrar_y_unificar_cajas(
 
         # Descartar recortes que son demasiado pequenos respecto a la imagen completa
         area_img = ancho_img * alto_img
-        if area_img > 0 and (w * h) / area_img < 0.0005:
+        if area_img > 0 and (w * h) / area_img < 0.00025:
             continue
 
         cajas_filtradas.append(([x1, y1, x2, y2], conf_val))
@@ -313,259 +179,165 @@ def dibujar_recuadro_con_etiqueta(
     """
     Dibuja un rectangulo alrededor de la patente y una pancarta con texto de alta legibilidad.
     """
-    cv2.rectangle(imagen, (x1, y1), (x2, y2), color_bgr, 3)
+    alto, ancho = imagen.shape[:2]
+    # Conservar el grosor y la altura del texto al reducir la imagen en pantalla.
+    factor = max(0.45, ancho / 1200, alto / 700)
+    cv2.rectangle(imagen, (x1, y1), (x2, y2), color_bgr, max(2, round(5 * factor)))
 
     fuente = cv2.FONT_HERSHEY_SIMPLEX
-    escala = 0.60
-    grosor = 2
-
-    (w1, h1), _ = cv2.getTextSize(texto_linea1, fuente, escala, grosor)
-    w2, h2 = 0, 0
+    margen = max(3, round(7 * factor))
+    lineas = [(texto_linea1, 0.90 * factor, max(1, round(2 * factor)))]
     if texto_linea2:
-        (w2, h2), _ = cv2.getTextSize(texto_linea2, fuente, escala - 0.1, grosor - 1)
+        lineas.append((texto_linea2, 0.72 * factor, max(1, round(1.6 * factor))))
 
-    ancho_fondo = max(w1, w2) + 16
-    alto_fondo = (h1 + 8) + (h2 + 8 if texto_linea2 else 4)
+    medidas = []
+    for texto, escala, grosor in lineas:
+        (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
+        medidas.append((ancho_texto, alto_texto, base))
 
-    bx1 = x1
-    by1 = max(0, y1 - alto_fondo - 4)
-    bx2 = min(imagen.shape[1], x1 + ancho_fondo)
-    by2 = max(by1 + alto_fondo, y1)
+    ancho_fondo = max(medida[0] for medida in medidas) + 2 * margen
+    alto_fondo = sum(h + base + margen for _, h, base in medidas) + margen
+    bx = max(0, min(x1, ancho - ancho_fondo))
+    by = max(0, y1 - alto_fondo)
+    cv2.rectangle(imagen, (bx, by), (min(ancho - 1, bx + ancho_fondo), by + alto_fondo), color_bgr, -1)
 
-    cv2.rectangle(imagen, (bx1, by1), (bx2, by2), color_bgr, -1)
-    cv2.putText(
-        imagen,
-        texto_linea1,
-        (bx1 + 8, by1 + h1 + 4),
-        fuente,
-        escala,
-        (255, 255, 255),
-        grosor,
-        cv2.LINE_AA
-    )
-
-    if texto_linea2:
-        cv2.putText(
-            imagen,
-            texto_linea2,
-            (bx1 + 8, by1 + h1 + h2 + 10),
-            fuente,
-            escala - 0.1,
-            (255, 255, 255),
-            grosor - 1,
-            cv2.LINE_AA
-        )
+    y = by + margen
+    for (texto, escala, grosor), (_, alto_texto, base) in zip(lineas, medidas):
+        cv2.putText(imagen, texto, (bx + margen, y + alto_texto), fuente,
+                    escala, (255, 255, 255), grosor, cv2.LINE_AA)
+        y += alto_texto + base + margen
 
 
-def procesar_cuadro(
-    imagen: Any,
-    modelo: YOLO,
-    nombre_archivo: str = "",
-    guardar_en_log: bool = True
-) -> Tuple[Any, List[Dict[str, Any]]]:
-    """
-    Procesa una imagen/fotograma:
-    1. Detecta patentes con YOLO.
-    2. Filtra y unifica cajas solapadas o invalidas.
-    3. Agrega margen de seguridad para no cortar letras en los bordes.
-    4. Lee caracteres con EasyOCR.
-    5. Valida formatos chilenos (Moderna y Antigua).
-    6. Consulta registro de patentes autorizadas.
-    7. Dibuja anotaciones legibles.
-    """
-    predicciones = modelo.predict(source=imagen, conf=0.25, verbose=False)
-    resultado = predicciones[0] if isinstance(predicciones, list) else next(iter(predicciones))
+def detectar_cajas(imagen, modelo):
+    alto, ancho = imagen.shape[:2]
+    resultado = modelo.predict(source=imagen, conf=0.25, verbose=False)[0]
+    cajas = resultado.boxes
+    if cajas is None or len(cajas) == 0:
+        return []
+    return filtrar_y_unificar_cajas(cajas.xyxy.tolist(), cajas.conf.tolist(), ancho, alto)
 
-    cajas_xyxy: List[List[float]] = []
-    confianzas_yolo: List[float] = []
 
-    boxes = getattr(resultado, "boxes", None)
-    if boxes is not None and len(boxes) > 0:
-        cajas_xyxy = boxes.xyxy.tolist()
-        confianzas_yolo = boxes.conf.tolist()
+def detectar_con_giro(imagen, modelo):
+    alto, ancho = imagen.shape[:2]
+    cajas = detectar_cajas(imagen, modelo)
+    if cajas:
+        return imagen, cajas, None
 
-    anotada = imagen.copy()
-    alto_img, ancho_img = imagen.shape[:2]
-    vehiculos_detectados: List[Dict[str, Any]] = []
+    # Si la foto esta muy inclinada, intentar de nuevo en los dos sentidos.
+    for angulo in (-40, 40):
+        giro = cv2.getRotationMatrix2D((ancho / 2, alto / 2), angulo, 1)
+        girada = cv2.warpAffine(imagen, giro, (ancho, alto))
+        cajas = detectar_cajas(girada, modelo)
+        if cajas:
+            return girada, cajas, cv2.invertAffineTransform(giro)
+    return imagen, [], None
 
-    cajas_validas = filtrar_y_unificar_cajas(cajas_xyxy, confianzas_yolo, ancho_img, alto_img)
 
-    for box, conf_yolo in cajas_validas:
-        x1, y1, x2, y2 = box
-        bw = x2 - x1
-        bh = y2 - y1
+def revisar_lectura(lectura, caja, confianza_yolo):
+    patente = lectura["patente"]
+    resultado = {
+        "caja": caja,
+        "texto_ocr": lectura["texto_ocr"],
+        "patente_limpia": patente,
+        "patente_detectada": formatear_patente(patente) if patente else "",
+        "tipo_patente": lectura["tipo"],
+        "confianza_ocr": lectura["confianza"] if lectura["texto_ocr"] else None,
+        "confianza_yolo": confianza_yolo,
+        "estado": lectura["estado"],
+        "motivo": lectura["motivo"],
+        "autorizado": False,
+        "patente_registrada": "",
+        "coincidencia": "",
+        "conductor": ""
+    }
 
-        # Agregar margen para capturar caracteres cercanos a los bordes
-        pad_x = int(bw * 0.06)
-        pad_y = int(bh * 0.04)
-        px1 = max(0, x1 - pad_x)
-        px2 = min(ancho_img, x2 + pad_x)
-        py1 = max(0, y1 - pad_y)
-        py2 = min(alto_img, y2 + pad_y)
-
-        recorte = imagen[py1:py2, px1:px2]
-        texto_ocr, conf_ocr = leer_patente(recorte)
-
-        patente_limpia, patente_formato, tipo_patente, es_valida = extraer_y_validar_patente_chilena(texto_ocr)
-
-        if not patente_limpia:
-            dibujar_recuadro_con_etiqueta(
-                anotada, px1, py1, px2, py2,
-                "PATENTE NO LEGIBLE", "",
-                (128, 128, 128)
-            )
-            continue
-
-        if not es_valida:
-            dibujar_recuadro_con_etiqueta(
-                anotada, px1, py1, px2, py2,
-                "FORMATO NO VALIDO", f"Leido: {patente_formato}",
-                (128, 128, 128)
-            )
-            continue
-
-        # Verificar autorizacion en registro CSV
-        autorizado, detalle = verificar_patente(patente_limpia)
-
-        conductor = detalle.get("conductor", "Desconocido")
-        patente_registrada = detalle.get("patente_registrada", "")
-        coincidencia = detalle.get("coincidencia", "NO_ENCONTRADA")
-
-        # Color: Verde para autorizado, Rojo para no autorizado
-        if autorizado:
-            color = (0, 180, 0)
-            linea1 = f"AUTORIZADO: {patente_formato}"
-            linea2 = f"Conductor: {conductor} ({tipo_patente})"
-        else:
-            color = (0, 0, 220)
-            linea1 = f"NO AUTORIZADO: {patente_formato}"
-            linea2 = f"Acceso denegado | Tipo: {tipo_patente}"
-
-        dibujar_recuadro_con_etiqueta(anotada, px1, py1, px2, py2, linea1, linea2, color)
-
-        datos_vehiculo = {
-            "patente_detectada": patente_formato,
-            "patente_limpia": patente_limpia,
-            "patente_registrada": patente_registrada,
-            "conductor": conductor,
-            "tipo_patente": tipo_patente,
+    # La lista de autorizados se consulta solo despues de decidir la lectura.
+    if resultado["estado"] == "LEIDA":
+        autorizado, detalle = verificar_patente(patente)
+        estado = "AUTORIZADO" if autorizado else "NO AUTORIZADO"
+        if detalle["estado"] == "REVISAR":
+            estado = "REVISAR"
+        resultado.update({
             "autorizado": autorizado,
-            "confianza_ocr": conf_ocr,
-            "confianza_yolo": conf_yolo
+            "estado": estado,
+            "patente_registrada": detalle["patente_registrada"],
+            "coincidencia": detalle["coincidencia"],
+            "conductor": detalle["conductor"] if autorizado else "",
+            "motivo": detalle.get("motivo", detalle["estado"])
+        })
+
+    return resultado
+
+
+def reconocer_patentes(imagen, modelo):
+    alto, ancho = imagen.shape[:2]
+    anotada = imagen.copy()
+    x0, y0 = 0, 0
+    zona = imagen
+    if ZONA_ACCESO is not None:
+        izquierda, arriba, derecha, abajo = ZONA_ACCESO
+        x0, y0 = int(izquierda * ancho), int(arriba * alto)
+        zona = imagen[y0:int(abajo * alto), x0:int(derecha * ancho)]
+
+    base, cajas, inversa = detectar_con_giro(zona, modelo)
+
+    if not cajas:
+        texto = "SIN PATENTE DETECTADA"
+        fuente = cv2.FONT_HERSHEY_SIMPLEX
+        escala = ancho / 650
+        grosor = max(1, round(2 * escala))
+        margen = max(3, round(12 * escala))
+        (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
+        cv2.rectangle(anotada, (margen, margen),
+                      (ancho_texto + 3 * margen, alto_texto + base + 3 * margen),
+                      (30, 30, 30), -1)
+        cv2.putText(anotada, texto, (2 * margen, alto_texto + 2 * margen),
+                    fuente, escala, (255, 255, 255), grosor, cv2.LINE_AA)
+        return anotada, [{"estado": "SIN DETECCION", "motivo": "No quedaron cajas de patente"}]
+
+    resultados = []
+    for (x1, y1, x2, y2), confianza in cajas:
+        margen_x = int((x2 - x1) * 0.06)
+        margen_y = int((y2 - y1) * 0.04)
+        x1, y1 = max(0, x1 - margen_x), max(0, y1 - margen_y)
+        x2, y2 = min(base.shape[1], x2 + margen_x), min(base.shape[0], y2 + margen_y)
+        lectura = leer_patente(base[y1:y2, x1:x2])
+
+        if inversa is not None:
+            esquinas = np.array([[(x1, y1), (x2, y1), (x1, y2), (x2, y2)]], dtype=float)
+            puntos = cv2.transform(esquinas, inversa)[0]
+            x1, y1 = puntos.min(axis=0).astype(int)
+            x2, y2 = puntos.max(axis=0).astype(int)
+        caja = (max(0, x1 + x0), max(0, y1 + y0), min(ancho, x2 + x0), min(alto, y2 + y0))
+        resultado = revisar_lectura(lectura, caja, confianza)
+        resultados.append(resultado)
+
+        estado = resultado["estado"]
+        colores = {
+            "AUTORIZADO": (0, 180, 0), "NO AUTORIZADO": (0, 0, 220),
+            "REVISAR": (0, 160, 230), "ILEGIBLE": (100, 100, 100)
         }
-        vehiculos_detectados.append(datos_vehiculo)
+        patente = resultado["patente_detectada"]
+        titulo = f"{estado}: {patente}" if patente else estado
+        subtitulo = resultado["conductor"] or resultado["texto_ocr"]
+        dibujar_recuadro_con_etiqueta(anotada, *caja, titulo, subtitulo, colores[estado])
 
-        if guardar_en_log:
-            registrar_evento_acceso(
-                archivo_origen=nombre_archivo,
-                patente_detectada=patente_formato,
-                patente_registrada=patente_registrada,
-                conductor=conductor,
-                tipo_patente=tipo_patente,
-                estado="AUTORIZADO" if autorizado else "NO AUTORIZADO",
-                coincidencia=coincidencia
-            )
-
-    return anotada, vehiculos_detectados
+    return anotada, resultados
 
 
-def procesar_archivo_foto(
-    ruta_archivo: Path,
-    modelo: YOLO
-) -> Tuple[Optional[Any], List[Dict[str, Any]]]:
-    """
-    Procesa una foto individual sin bloquear, guarda el resultado y lo retorna para la galeria final.
-    """
-    imagen = cv2.imread(str(ruta_archivo))
+def procesar_archivo_foto(ruta_archivo, modelo):
+    imagen = cargar_foto(ruta_archivo)
     if imagen is None:
-        print(f"Error: No se pudo abrir la imagen en {ruta_archivo}")
-        return None, []
+        return None, [{"estado": "ERROR ARCHIVO", "motivo": "No se pudo abrir la foto"}]
 
-    anotada, vehiculos = procesar_cuadro(
-        imagen,
-        modelo,
-        nombre_archivo=ruta_archivo.name,
-        guardar_en_log=True
-    )
-
-    if not vehiculos:
-        print("  -> Sin patentes validas reconocidas.")
-    else:
-        for v in vehiculos:
-            estado_txt = "AUTORIZADO" if v["autorizado"] else "NO AUTORIZADO"
-            print(f"  -> [{estado_txt}] Patente: {v['patente_detectada']} ({v['tipo_patente']}) | Conductor: {v['conductor']}")
-
-    CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    salida_img = CARPETA_SALIDAS / f"resultado_{ruta_archivo.name}"
-    cv2.imwrite(str(salida_img), anotada)
-
-    return anotada, vehiculos
-
-
-def procesar_archivo_video(ruta_archivo: Path, modelo: YOLO) -> None:
-    """
-    Procesa un video fotograma a fotograma y guarda el video resultante en runs/control_accesos.
-    """
-    captura = cv2.VideoCapture(str(ruta_archivo))
-    if not captura.isOpened():
-        print(f"Error: No se pudo abrir el video en {ruta_archivo}")
-        return
-
-    fps = captura.get(cv2.CAP_PROP_FPS)
-    if not math.isfinite(fps) or fps <= 0:
-        fps = 30.0
-
-    ancho = int(captura.get(cv2.CAP_PROP_FRAME_WIDTH))
-    alto = int(captura.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames = int(captura.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    salida_video = CARPETA_SALIDAS / f"resultado_{ruta_archivo.stem}.mp4"
-
-    escritor = cv2.VideoWriter(
-        str(salida_video),
-        cv2.VideoWriter.fourcc(*"mp4v"),
-        fps,
-        (ancho, alto)
-    )
-
-    fotograma_num = 0
-    vehiculos_registrados_video = set()
-
-    try:
-        while True:
-            ret, frame = captura.read()
-            if not ret:
-                break
-
-            fotograma_num += 1
-            guardar_log = (fotograma_num % 15 == 0)
-
-            anotado, vehiculos = procesar_cuadro(
-                frame,
-                modelo,
-                nombre_archivo=ruta_archivo.name,
-                guardar_en_log=guardar_log
-            )
-
-            for v in vehiculos:
-                clave = (v["patente_detectada"], v["autorizado"])
-                if clave not in vehiculos_registrados_video:
-                    vehiculos_registrados_video.add(clave)
-                    est = "AUTORIZADO" if v["autorizado"] else "NO AUTORIZADO"
-                    print(f"  Frame {fotograma_num}: [{est}] {v['patente_detectada']} ({v['conductor']})")
-
-            escritor.write(anotado)
-
-            if total_frames > 0 and fotograma_num % 30 == 0:
-                progreso = (fotograma_num / total_frames) * 100
-                print(f"  Progreso video: {fotograma_num}/{total_frames} ({progreso:.1f}%)")
-
-    finally:
-        captura.release()
-        escritor.release()
-
-    print(f"  Video guardado en: {salida_video}")
+    anotada, resultados = reconocer_patentes(imagen, modelo)
+    nombre = ruta_archivo.name
+    if ruta_archivo.suffix.lower() == ".heic":
+        nombre += ".png"
+    salida = CARPETA_SALIDAS / f"resultado_{nombre}"
+    if not cv2.imwrite(str(salida), anotada):
+        resultados.append({"estado": "ERROR SALIDA", "motivo": "No se pudo guardar la foto"})
+    return anotada, resultados
 
 
 def mostrar_galeria(lista_galeria: List[Dict[str, Any]]) -> None:
@@ -596,40 +368,19 @@ def mostrar_galeria(lista_galeria: List[Dict[str, Any]]) -> None:
 
     while True:
         item = lista_galeria[idx]
-        imagen_base = item["imagen"].copy()
-        nombre_archivo = item["nombre_archivo"]
+        imagen = item["imagen"]
+        alto, ancho = imagen.shape[:2]
+        escala = min(1200 / ancho, 700 / alto)
+        interpolacion = cv2.INTER_AREA if escala < 1 else cv2.INTER_LINEAR
+        vista = cv2.resize(imagen, (max(1, round(ancho * escala)), max(1, round(alto * escala))),
+                           interpolation=interpolacion)
 
-        # Dibujar banner inferior exclusivamente con [N°/Total] nombre_archivo
-        h_img, w_img = imagen_base.shape[:2]
-        alto_banner = max(45, int(h_img * 0.08))
-        color_banner = (40, 40, 40)
-
-        cv2.rectangle(
-            imagen_base,
-            (0, h_img - alto_banner),
-            (w_img, h_img),
-            color_banner,
-            -1
-        )
-
-        texto_banner = f"[{idx + 1}/{total}] {nombre_archivo}"
-
-        fuente = cv2.FONT_HERSHEY_SIMPLEX
-        escala_fuente = min(0.65, max(0.45, w_img / 1200.0))
-        grosor = 2 if escala_fuente >= 0.55 else 1
-
-        cv2.putText(
-            imagen_base,
-            texto_banner,
-            (15, h_img - int(alto_banner * 0.35)),
-            fuente,
-            escala_fuente,
-            (255, 255, 255),
-            grosor,
-            cv2.LINE_AA
-        )
-
-        cv2.imshow(nombre_ventana, imagen_base)
+        # Agregar el banner a la vista ya escalada, debajo de la foto.
+        vista = cv2.copyMakeBorder(vista, 0, 50, 0, 0, cv2.BORDER_CONSTANT, value=(40, 40, 40))
+        texto = f"[{idx + 1}/{total}] {item['nombre_archivo']}"
+        cv2.putText(vista, texto, (15, vista.shape[0] - 17), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.imshow(nombre_ventana, vista)
 
         tecla = cv2.waitKeyEx(50)
 
@@ -665,11 +416,11 @@ def main() -> None:
     CARPETA_VEHICULOS.mkdir(parents=True, exist_ok=True)
     archivos = [
         f for f in sorted(CARPETA_VEHICULOS.iterdir())
-        if f.is_file() and f.suffix.lower() in (EXTENSIONES_FOTOS | EXTENSIONES_VIDEOS)
+        if f.is_file() and f.suffix.lower() in EXTENSIONES_FOTOS
     ]
 
     if not archivos:
-        print(f"\nNo se encontraron fotos ni videos en la carpeta:")
+        print(f"\nNo se encontraron fotos en la carpeta:")
         print(f"  {CARPETA_VEHICULOS}")
         print("Agrega archivos a esa carpeta y vuelve a ejecutar el programa.")
         return
@@ -680,24 +431,32 @@ def main() -> None:
     print(f"Archivos encontrados en 'Registro de vehiculos': {len(archivos)}")
     print("Iniciando procesamiento por lotes...\n")
 
-    lista_galeria: List[Dict[str, Any]] = []
+    cargar_registro(forzar_recarga=True)
+    CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
+    corrida = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    filas_log = []
+    lista_galeria = []
 
     for i, archivo in enumerate(archivos, start=1):
-        ext = archivo.suffix.lower()
         print(f"[{i}/{len(archivos)}] Procesando: {archivo.name}")
 
-        if ext in EXTENSIONES_FOTOS:
-            anotada, vehiculos = procesar_archivo_foto(archivo, modelo)
-            if anotada is not None:
-                lista_galeria.append({
-                    "nombre_archivo": archivo.name,
-                    "imagen": anotada,
-                    "vehiculos": vehiculos
-                })
-        elif ext in EXTENSIONES_VIDEOS:
-            procesar_archivo_video(archivo, modelo)
-        else:
-            print(f"  Formato no compatible: {ext}")
+        anotada, resultados = procesar_archivo_foto(archivo, modelo)
+        for resultado in resultados:
+            estado = resultado["estado"]
+            patente = resultado.get("patente_detectada", "") or resultado.get("texto_ocr", "")
+            print(f"  -> [{estado}] {patente}")
+            filas_log.append(fila_bitacora(archivo.name, resultado))
+        if anotada is not None:
+            lista_galeria.append({
+                "nombre_archivo": archivo.name,
+                "imagen": anotada
+            })
+
+    try:
+        guardar_bitacora(corrida, filas_log)
+    except PermissionError:
+        print(f"No se pudo reemplazar {RUTA_LOG_ACCESOS}. Si esta abierto en Excel, cierralo y vuelve a correr el programa.")
+        return
 
     print("\n" + "=" * 60)
     print(" PROCESAMIENTO POR LOTES COMPLETADO ")

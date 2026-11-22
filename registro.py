@@ -66,6 +66,7 @@ def cargar_registro(ruta_csv: Optional[Path] = None, forzar_recarga: bool = Fals
     contenido_leido = False
 
     for codificacion in encodings:
+        registro.clear()
         try:
             with open(archivo, mode="r", encoding=codificacion) as f:
                 lector = csv.DictReader(f)
@@ -151,14 +152,14 @@ def verificar_patente(patente: str, ruta_csv: Optional[Path] = None) -> Tuple[bo
     # 1. Busqueda exacta
     if patente_limpia in registro:
         datos = registro[patente_limpia].copy()
-        estado = datos.get("estado", "AUTORIZADO").upper()
+        estado = datos.get("estado", "").upper()
         es_autorizado = estado == "AUTORIZADO"
 
         return es_autorizado, {
             "patente_consultada": patente_limpia,
             "patente_registrada": patente_limpia,
             "conductor": datos.get("conductor", "Sin asignar"),
-            "estado": estado,
+            "estado": estado or "SIN ESTADO",
             "datos_completos": datos,
             "coincidencia": "EXACTA"
         }

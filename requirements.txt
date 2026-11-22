@@ -7,3 +7,4 @@ torchvision==0.25.0
 opencv-python==4.13.0.92
 numpy==2.3.5
 matplotlib==3.10.8
+pillow-heif==1.8.0
