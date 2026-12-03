@@ -133,8 +133,7 @@ def verificar_patente(patente: str, ruta_csv: Optional[Path] = None) -> Tuple[bo
     Verifica si una patente esta autorizada en el registro de la empresa.
 
     Solo una coincidencia exacta puede autorizar el acceso.
-    Una coincidencia aproximada se informa para revision, pero se rechaza
-    para evitar permitir el ingreso por una lectura OCR incorrecta.
+    Una coincidencia aproximada se registra como no autorizada.
     """
     patente_limpia = limpiar_patente(patente)
     if not patente_limpia:
@@ -164,7 +163,7 @@ def verificar_patente(patente: str, ruta_csv: Optional[Path] = None) -> Tuple[bo
             "coincidencia": "EXACTA"
         }
 
-    # 2. Coincidencia aproximada: solo se entrega como sugerencia
+    # 2. Coincidencia aproximada: se guarda como diagnostico
     patente_similar = _buscar_patente_similar(patente_limpia, registro)
     if patente_similar is not None:
         datos = registro[patente_similar].copy()
@@ -172,10 +171,10 @@ def verificar_patente(patente: str, ruta_csv: Optional[Path] = None) -> Tuple[bo
             "patente_consultada": patente_limpia,
             "patente_registrada": patente_similar,
             "conductor": datos.get("conductor", "Sin asignar"),
-            "estado": "REVISAR",
+            "estado": "NO AUTORIZADO",
             "datos_completos": datos,
-            "coincidencia": "APROXIMADA_REVISAR",
-            "motivo": "La lectura OCR no coincide exactamente. Se requiere revision manual."
+            "coincidencia": "APROXIMADA",
+            "motivo": "La lectura OCR no coincide exactamente con la patente registrada"
         }
 
     # 3. No encontrada
@@ -197,7 +196,7 @@ if __name__ == "__main__":
     pruebas = [
         "PTKX93",      # Coincidencia exacta
         "PT KX-93",   # Coincidencia exacta con formato
-        "PTKX9B",      # Posible confusion OCR: requiere revision manual
+        "PTKX9B",      # Posible confusion OCR: coincidencia aproximada
         "BBCL12",     # Otra patente registrada
         "XXYY99"      # Patente no registrada
     ]

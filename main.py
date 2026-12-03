@@ -1,15 +1,15 @@
 # Detecta patentes en fotos, lee sus caracteres y verifica autorizacion.
 
 import csv
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
+from uuid import uuid4
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from lector import cargar_foto, formatear_patente, leer_patente
+from lector import cargar_foto, elegir_lectura, formatear_patente
 from registro import cargar_registro, verificar_patente
 
 CARPETA_PROYECTO = Path(__file__).resolve().parent
@@ -25,24 +25,22 @@ EXTENSIONES_FOTOS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic"}
 # (izquierda, arriba, derecha, abajo) como fracciones entre 0 y 1.
 ZONA_ACCESO: tuple[float, float, float, float] | None = None
 COLUMNAS_LOG = [
-    "Corrida", "Fecha", "Hora", "Archivo", "Texto_OCR",
+    "Archivo", "Texto_OCR",
     "Patente_Detectada", "Patente_Registrada", "Conductor", "Tipo_Patente",
     "Estado", "Coincidencia", "Confianza_YOLO", "Confianza_OCR", "Motivo"
 ]
 
 
-def guardar_bitacora(corrida, filas):
+def guardar_bitacora(filas):
     CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    temporal = RUTA_LOG_ACCESOS.with_name(f"registro_accesos_{corrida}.tmp")
+    temporal = RUTA_LOG_ACCESOS.with_name(f"registro_accesos_{uuid4().hex}.tmp")
 
     # Reemplazar el CSV completo cuando la nueva bitacora ya esta escrita.
     try:
         with temporal.open("w", encoding="utf-8-sig", newline="") as archivo:
             escritor = csv.DictWriter(archivo, fieldnames=COLUMNAS_LOG)
             escritor.writeheader()
-            for fila in filas:
-                fila["Corrida"] = corrida
-                escritor.writerow(fila)
+            escritor.writerows(filas)
         temporal.replace(RUTA_LOG_ACCESOS)
     finally:
         if temporal.exists():
@@ -50,10 +48,7 @@ def guardar_bitacora(corrida, filas):
 
 
 def fila_bitacora(nombre, resultado):
-    ahora = datetime.now()
     fila = {
-        "Fecha": ahora.strftime("%Y-%m-%d"),
-        "Hora": ahora.strftime("%H:%M:%S"),
         "Archivo": nombre,
         "Texto_OCR": resultado.get("texto_ocr", ""),
         "Patente_Detectada": resultado.get("patente_detectada", ""),
@@ -233,7 +228,7 @@ def detectar_con_giro(imagen, modelo):
     return imagen, [], None
 
 
-def revisar_lectura(lectura, caja, confianza_yolo):
+def verificar_lectura(lectura, caja, confianza_yolo):
     patente = lectura["patente"]
     resultado = {
         "caja": caja,
@@ -255,15 +250,14 @@ def revisar_lectura(lectura, caja, confianza_yolo):
     if resultado["estado"] == "LEIDA":
         autorizado, detalle = verificar_patente(patente)
         estado = "AUTORIZADO" if autorizado else "NO AUTORIZADO"
-        if detalle["estado"] == "REVISAR":
-            estado = "REVISAR"
+        motivo_registro = detalle.get("motivo", detalle["estado"])
         resultado.update({
             "autorizado": autorizado,
             "estado": estado,
             "patente_registrada": detalle["patente_registrada"],
             "coincidencia": detalle["coincidencia"],
             "conductor": detalle["conductor"] if autorizado else "",
-            "motivo": detalle.get("motivo", detalle["estado"])
+            "motivo": ". ".join(filter(None, (lectura["motivo"], motivo_registro)))
         })
 
     return resultado
@@ -293,51 +287,57 @@ def reconocer_patentes(imagen, modelo):
                       (30, 30, 30), -1)
         cv2.putText(anotada, texto, (2 * margen, alto_texto + 2 * margen),
                     fuente, escala, (255, 255, 255), grosor, cv2.LINE_AA)
-        return anotada, [{"estado": "SIN DETECCION", "motivo": "No quedaron cajas de patente"}]
+        return anotada, {"estado": "SIN DETECCION", "motivo": "No quedaron cajas de patente"}
 
-    resultados = []
+    cajas_con_margen = []
     for (x1, y1, x2, y2), confianza in cajas:
         margen_x = int((x2 - x1) * 0.06)
         margen_y = int((y2 - y1) * 0.04)
         x1, y1 = max(0, x1 - margen_x), max(0, y1 - margen_y)
         x2, y2 = min(base.shape[1], x2 + margen_x), min(base.shape[0], y2 + margen_y)
-        lectura = leer_patente(base[y1:y2, x1:x2])
+        cajas_con_margen.append(((x1, y1, x2, y2), confianza))
 
-        if inversa is not None:
-            esquinas = np.array([[(x1, y1), (x2, y1), (x1, y2), (x2, y2)]], dtype=float)
-            puntos = cv2.transform(esquinas, inversa)[0]
-            x1, y1 = puntos.min(axis=0).astype(int)
-            x2, y2 = puntos.max(axis=0).astype(int)
-        caja = (max(0, x1 + x0), max(0, y1 + y0), min(ancho, x2 + x0), min(alto, y2 + y0))
-        resultado = revisar_lectura(lectura, caja, confianza)
-        resultados.append(resultado)
+    lectura, (x1, y1, x2, y2), confianza = elegir_lectura(base, cajas_con_margen)
+    if inversa is not None:
+        esquinas = np.array([[(x1, y1), (x2, y1), (x1, y2), (x2, y2)]], dtype=float)
+        puntos = cv2.transform(esquinas, inversa)[0]
+        x1, y1 = puntos.min(axis=0).astype(int)
+        x2, y2 = puntos.max(axis=0).astype(int)
+    caja = (max(0, x1 + x0), max(0, y1 + y0), min(ancho, x2 + x0), min(alto, y2 + y0))
+    resultado = verificar_lectura(lectura, caja, confianza)
 
-        estado = resultado["estado"]
-        colores = {
-            "AUTORIZADO": (0, 180, 0), "NO AUTORIZADO": (0, 0, 220),
-            "REVISAR": (0, 160, 230), "ILEGIBLE": (100, 100, 100)
-        }
-        patente = resultado["patente_detectada"]
-        titulo = f"{estado}: {patente}" if patente else estado
-        subtitulo = resultado["conductor"] or resultado["texto_ocr"]
-        dibujar_recuadro_con_etiqueta(anotada, *caja, titulo, subtitulo, colores[estado])
+    estado = resultado["estado"]
+    colores = {
+        "AUTORIZADO": (0, 180, 0), "NO AUTORIZADO": (0, 0, 220),
+        "LECTURA NO CONFIRMADA": (0, 160, 230), "ILEGIBLE": (100, 100, 100)
+    }
+    patente = resultado["patente_detectada"]
+    titulo = f"{estado}: {patente}" if patente else estado
+    subtitulo = resultado["conductor"] or resultado["texto_ocr"]
+    dibujar_recuadro_con_etiqueta(anotada, *caja, titulo, subtitulo, colores[estado])
 
-    return anotada, resultados
+    return anotada, resultado
 
 
 def procesar_archivo_foto(ruta_archivo, modelo):
     imagen = cargar_foto(ruta_archivo)
     if imagen is None:
-        return None, [{"estado": "ERROR ARCHIVO", "motivo": "No se pudo abrir la foto"}]
+        return None, {"estado": "ERROR ARCHIVO", "motivo": "No se pudo abrir la foto"}
 
-    anotada, resultados = reconocer_patentes(imagen, modelo)
+    anotada, resultado = reconocer_patentes(imagen, modelo)
     nombre = ruta_archivo.name
     if ruta_archivo.suffix.lower() == ".heic":
         nombre += ".png"
     salida = CARPETA_SALIDAS / f"resultado_{nombre}"
-    if not cv2.imwrite(str(salida), anotada):
-        resultados.append({"estado": "ERROR SALIDA", "motivo": "No se pudo guardar la foto"})
-    return anotada, resultados
+    try:
+        guardada = cv2.imwrite(str(salida), anotada)
+    except cv2.error:
+        guardada = False
+    if not guardada:
+        aviso = "No se pudo guardar la foto anotada"
+        print(f"  -> [ERROR SALIDA] {aviso}")
+        resultado["motivo"] = ". ".join(filter(None, (resultado["motivo"], aviso)))
+    return anotada, resultado
 
 
 def mostrar_galeria(lista_galeria: List[Dict[str, Any]]) -> None:
@@ -433,19 +433,17 @@ def main() -> None:
 
     cargar_registro(forzar_recarga=True)
     CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    corrida = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     filas_log = []
     lista_galeria = []
 
     for i, archivo in enumerate(archivos, start=1):
         print(f"[{i}/{len(archivos)}] Procesando: {archivo.name}")
 
-        anotada, resultados = procesar_archivo_foto(archivo, modelo)
-        for resultado in resultados:
-            estado = resultado["estado"]
-            patente = resultado.get("patente_detectada", "") or resultado.get("texto_ocr", "")
-            print(f"  -> [{estado}] {patente}")
-            filas_log.append(fila_bitacora(archivo.name, resultado))
+        anotada, resultado = procesar_archivo_foto(archivo, modelo)
+        estado = resultado["estado"]
+        patente = resultado.get("patente_detectada", "") or resultado.get("texto_ocr", "")
+        print(f"  -> [{estado}] {patente}")
+        filas_log.append(fila_bitacora(archivo.name, resultado))
         if anotada is not None:
             lista_galeria.append({
                 "nombre_archivo": archivo.name,
@@ -453,7 +451,7 @@ def main() -> None:
             })
 
     try:
-        guardar_bitacora(corrida, filas_log)
+        guardar_bitacora(filas_log)
     except PermissionError:
         print(f"No se pudo reemplazar {RUTA_LOG_ACCESOS}. Si esta abierto en Excel, cierralo y vuelve a correr el programa.")
         return

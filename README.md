@@ -6,10 +6,11 @@ patentes chilenas y comprueba si figuran en el registro de autorizados.
 
 ## Como funciona
 
-1. YOLOv8 localiza la patente en la fotografia.
-2. OpenCV recorta la zona detectada y prepara la imagen.
-3. EasyOCR lee los caracteres y el programa comprueba si corresponden a un
-   formato de patente chilena.
+1. YOLOv8 propone zonas donde podria haber una patente.
+2. OpenCV recorta y prepara las zonas detectadas.
+3. EasyOCR lee los caracteres. Si sobran caracteres, el programa intenta una
+   relectura automatica con recortes mas ajustados. La recuperacion exige que
+   dos variantes coincidan en una patente completa.
 4. El programa consulta `patentes_autorizadas.csv` y guarda el resultado en
    una imagen anotada y en la bitacora.
 
@@ -18,7 +19,7 @@ modelos de EasyOCR en `modelos/easyocr/`.
 
 ## Como usarlo
 
-1. Colocar las fotos en `Registro de vehiculos`. Se admiten `.jpg`, `.jpeg`,
+1. Crear una carpeta llamada `Registro de vehiculos`. Se admiten `.jpg`, `.jpeg`,
    `.png`, `.bmp`, `.webp` y `.heic`.
 2. Completar `patentes_autorizadas.csv` con los vehiculos de prueba.
    Conserva los encabezados. Este es un ejemplo ficticio.
@@ -38,15 +39,15 @@ D o la flecha derecha para avanzar y Esc para cerrar.
 Las fotos anotadas y el archivo `registro_accesos.csv` se guardan en
 `Registro de vehiculos/Resultados`. Las salidas de fotos HEIC se guardan
 como PNG. La bitacora se reemplaza al finalizar cada corrida con fotos y
-contiene el nombre del archivo, el texto que leyo el OCR, la patente
-interpretada, las confianzas, el estado y el motivo de la decision. La fecha
-y la hora corresponden al procesamiento de la foto.
+guarda una fila por imagen con el nombre del archivo, el texto que leyo el
+OCR, la patente interpretada, las confianzas, el estado y el motivo de la
+decision.
 
 | Estado | Significado |
 | --- | --- |
 | `AUTORIZADO` | La lectura coincide con una patente cuyo estado en el CSV es `AUTORIZADO`. |
-| `NO AUTORIZADO` | La lectura se pudo consultar y no tiene una autorizacion asociada. |
-| `REVISAR` | La lectura o la coincidencia requiere revision manual. |
+| `NO AUTORIZADO` | La lectura confirmada no tiene una coincidencia exacta autorizada. |
+| `LECTURA NO CONFIRMADA` | El OCR obtuvo una patente candidata, pero las lecturas discreparon o tuvieron poco respaldo. El sistema no autoriza el acceso. |
 | `ILEGIBLE` | El programa encontro una caja, pero no obtuvo una lectura valida. |
 | `SIN DETECCION` | El programa no encontro una caja de patente que superara los filtros. |
 

@@ -55,14 +55,19 @@ def formatear_patente(patente):
     return f"{patente[:2]} {patente[2:4]}-{patente[4:]}"
 
 
-def interpretar_lectura(texto):
-    # Quitar separadores y ruido conocido. Un remache puede aparecer entre bloques.
+def limpiar_texto_ocr(texto):
     bloques = re.findall(r"[A-Z0-9]+", texto.upper())
     limpio = "".join(bloque for bloque in bloques if bloque not in PALABRAS_RUIDO)
     for palabra in ("CHILE", "CHLE", "WILE", "CHIL", "HILE", "CHALE", "CHXLE", "CHLLE"):
         if len(limpio) >= 6 + len(palabra) and limpio.endswith(palabra):
             limpio = limpio[:-len(palabra)]
             break
+    return limpio
+
+
+def interpretar_lectura(texto):
+    # Un remache puede aparecer entre los bloques de la patente.
+    limpio = limpiar_texto_ocr(texto)
 
     candidatas = []
     for letras, tipo in FORMATOS.items():
@@ -223,28 +228,71 @@ def _obtener_lecturas_linea(salida_ocr, alto_img=None):
     return lecturas
 
 
+def leer_lineas_ocr(variante):
+    salida = lector.readtext(
+        variante,
+        allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        detail=1,
+        paragraph=False
+    )
+    return _obtener_lecturas_linea(salida, variante.shape[0])
+
+
+def recuperar_lectura_larga(imagen, textos_largos):
+    alto, ancho = imagen.shape[:2]
+    lecturas = {}
+    # Centrar el OCR en los caracteres y reducir el ruido de los bordes.
+    for margen_superior, margen_inferior, margen_lateral in ((0.12, 0.16, 0.06), (0.20, 0.23, 0.05)):
+        recorte = imagen[
+            int(alto * margen_superior):round(alto * (1 - margen_inferior)),
+            int(ancho * margen_lateral):round(ancho * (1 - margen_lateral))
+        ]
+        for variante in generar_variantes_ocr(recorte)[:3]:
+            candidatas = {}
+            for texto, confianza in leer_lineas_ocr(variante):
+                patente, tipo, directa = interpretar_lectura(texto)
+                if confianza < CONFIANZA_MINIMA or not directa or patente != limpiar_texto_ocr(texto):
+                    continue
+                # Solo aceptar caracteres que ya estaban en una lectura larga, en el mismo orden.
+                patron = ".*".join(patente)
+                if any(re.search(patron, original) for original in textos_largos):
+                    candidatas[patente] = max(candidatas.get(patente, (0, tipo)), (confianza, tipo))
+
+            for patente, (confianza, tipo) in candidatas.items():
+                datos = lecturas.setdefault(patente, {
+                    "patente": patente, "tipo": tipo, "confianza": 0,
+                    "votos": 0, "directa": True
+                })
+                datos["votos"] += 1
+                datos["confianza"] = max(datos["confianza"], confianza)
+
+    if len(lecturas) == 1:
+        datos = next(iter(lecturas.values()))
+        if datos["votos"] >= 2:
+            return datos
+    return None
+
+
 def leer_patente(imagen):
     # Cada variante aporta como maximo un voto. Las dos primeras suelen bastar.
     lecturas = {}
+    textos_largos = {}
     texto_original = ""
     confianza_original = 0
 
     for variante in generar_variantes_ocr(imagen):
-        salida = lector.readtext(
-            variante,
-            allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-            detail=1,
-            paragraph=False
-        )
-
         mejor = None
-        for texto, confianza in _obtener_lecturas_linea(salida, variante.shape[0]):
+        for texto, confianza in leer_lineas_ocr(variante):
             if confianza > confianza_original:
                 texto_original, confianza_original = texto, confianza
             if confianza < 0.35:
                 continue
 
             patente, tipo, directa = interpretar_lectura(texto)
+            if not patente:
+                limpio = limpiar_texto_ocr(texto)
+                if len(limpio) > 6 and confianza > textos_largos.get(limpio, (0, ""))[0]:
+                    textos_largos[limpio] = (confianza, texto)
             if patente and (mejor is None or (directa, confianza) > (mejor[4], mejor[1])):
                 mejor = (texto, confianza, patente, tipo, directa)
 
@@ -266,27 +314,61 @@ def leer_patente(imagen):
         if len(lecturas) == 1 and datos["votos"] >= 2 and datos["directa"] and datos["confianza"] >= CONFIANZA_MINIMA:
             break
 
-    if not lecturas:
-        tiene_formato_dudoso = len(re.sub(r"[^A-Z0-9]", "", texto_original.upper())) >= 6
-        estado = "REVISAR" if tiene_formato_dudoso and confianza_original >= 0.35 else "ILEGIBLE"
-        return {
-            "patente": "", "tipo": "", "texto_ocr": texto_original,
-            "confianza": confianza_original, "estado": estado,
-            "motivo": "El OCR no entrego una patente completa y valida"
-        }
-
-    datos = max(lecturas.values(), key=lambda item: (item["votos"], item["directa"], item["confianza"]))
-    motivo = ""
-    if len(lecturas) > 1:
+    datos = max(lecturas.values(), key=lambda item: (item["votos"], item["directa"], item["confianza"]), default=None)
+    if datos is None:
+        datos = {"patente": "", "tipo": "", "texto_ocr": texto_original, "confianza": confianza_original}
+        motivo = "El OCR no entrego una patente completa y valida"
+    elif len(lecturas) > 1:
         motivo = "Las variantes de OCR discrepan"
     elif not datos["directa"]:
         motivo = "La lectura necesita corregir un caracter"
     elif datos["votos"] < 2 or datos["confianza"] < CONFIANZA_MINIMA:
         motivo = "La lectura tiene poco respaldo o confianza"
+    else:
+        motivo = ""
 
-    datos["estado"] = "REVISAR" if motivo else "LEIDA"
+    if motivo and textos_largos:
+        recuperada = recuperar_lectura_larga(imagen, textos_largos)
+        if recuperada and all(p == recuperada["patente"] or not d["directa"] for p, d in lecturas.items()):
+            patron = ".*".join(recuperada["patente"])
+            _, texto = max(datos_texto for original, datos_texto in textos_largos.items() if re.search(patron, original))
+            recuperada.update({
+                "texto_ocr": texto, "estado": "LEIDA",
+                "motivo": "Patente confirmada al releer el recorte con caracteres sobrantes"
+            })
+            return recuperada
+        motivo += ". La relectura de caracteres sobrantes no confirmo la patente"
+
+    if motivo:
+        datos["estado"] = "LECTURA NO CONFIRMADA" if datos["patente"] else "ILEGIBLE"
+    else:
+        datos["estado"] = "LEIDA"
     datos["motivo"] = motivo
     return datos
+
+
+def elegir_lectura(imagen, cajas):
+    """Devuelve la mejor lectura entre las cajas de una foto. Requiere al menos una caja."""
+    mejor = None
+    mejor_prioridad = None
+    for caja, confianza_yolo in cajas:
+        x1, y1, x2, y2 = caja
+        lectura = leer_patente(imagen[y1:y2, x1:x2])
+        tiene_patente = bool(lectura["patente"])
+        prioridad = (
+            lectura["estado"] == "LEIDA",
+            tiene_patente,
+            lectura.get("votos", 0),
+            lectura.get("directa", False),
+            lectura["confianza"] if tiene_patente else 0,
+            confianza_yolo,
+        )
+        if mejor_prioridad is None or prioridad > mejor_prioridad:
+            mejor = (lectura, caja, confianza_yolo)
+            mejor_prioridad = prioridad
+    if mejor is None:
+        raise ValueError("Se necesita al menos una caja para elegir una lectura")
+    return mejor
 
 
 def probar_con_foto():
@@ -353,45 +435,39 @@ def probar_con_foto():
         else:
             print("-> No se pudo extraer texto alfanumerico.")
     else:
-        print(f"\n¡Se encontraron {len(cajas_xyxy)} patente(s) detectada(s)!")
-        for i, (coords, conf_yolo_raw) in enumerate(zip(cajas_xyxy, confianzas_yolo), start=1):
-            x1, y1 = int(coords[0]), int(coords[1])
-            x2, y2 = int(coords[2]), int(coords[3])
-            conf_yolo = float(conf_yolo_raw)
+        cajas = []
+        for coords, confianza in zip(cajas_xyxy, confianzas_yolo):
+            x1, y1, x2, y2 = map(int, coords)
+            caja = (max(0, x1), max(0, y1), min(ancho_img, x2), min(alto_img, y2))
+            cajas.append((caja, confianza))
 
-            # Asegurar coordenadas dentro de la imagen
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(ancho_img, x2), min(alto_img, y2)
+        lectura, (x1, y1, x2, y2), conf_yolo = elegir_lectura(imagen, cajas)
+        texto = lectura["patente"]
+        conf_ocr = lectura["confianza"]
 
-            recorte = imagen[y1:y2, x1:x2]
-            lectura = leer_patente(recorte)
-            texto = lectura["patente"]
-            conf_ocr = lectura["confianza"]
+        print("\n--- Patente seleccionada ---")
+        print(f"Coordenadas: ({x1}, {y1}) a ({x2}, {y2})")
+        print(f"Confianza YOLO: {conf_yolo * 100:.1f}%")
+        if texto:
+            texto_formato = formatear_patente(texto)
+            print(f"Texto reconocido (OCR): {texto_formato}")
+            print(f"Confianza promedio OCR: {conf_ocr * 100:.1f}%")
+            etiqueta = f"{texto_formato} ({conf_ocr * 100:.0f}%)"
+        else:
+            print("Texto reconocido (OCR): No se reconocio texto legible.")
+            etiqueta = f"Patente ({conf_yolo * 100:.0f}%)"
 
-            print(f"\n--- Patente #{i} ---")
-            print(f"Coordenadas: ({x1}, {y1}) a ({x2}, {y2})")
-            print(f"Confianza YOLO: {conf_yolo * 100:.1f}%")
-            if texto:
-                texto_formato = formatear_patente(texto)
-                print(f"Texto reconocido (OCR): {texto_formato}")
-                print(f"Confianza promedio OCR: {conf_ocr * 100:.1f}%")
-                etiqueta = f"{texto_formato} ({conf_ocr * 100:.0f}%)"
-            else:
-                print("Texto reconocido (OCR): No se reconocio texto legible.")
-                etiqueta = f"Patente ({conf_yolo * 100:.0f}%)"
-
-            # Dibujar recuadro y texto en la imagen anotada
-            cv2.rectangle(imagen_anotada, (x1, y1), (x2, y2), (0, 255, 0), 3)
-            cv2.putText(
-                imagen_anotada,
-                etiqueta,
-                (x1, max(y1 - 10, 30)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.9,
-                (0, 255, 0),
-                2,
-                cv2.LINE_AA
-            )
+        cv2.rectangle(imagen_anotada, (x1, y1), (x2, y2), (0, 255, 0), 3)
+        cv2.putText(
+            imagen_anotada,
+            etiqueta,
+            (x1, max(y1 - 10, 30)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (0, 255, 0),
+            2,
+            cv2.LINE_AA
+        )
 
     # Guardar copia con las anotaciones en runs/pruebas
     carpeta_runs = CARPETA / "runs" / "pruebas"
