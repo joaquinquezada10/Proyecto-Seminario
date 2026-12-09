@@ -1,7 +1,8 @@
-# Detecta patentes en fotos, lee sus caracteres y verifica autorizacion.
+# Detecta patentes en fotos, lee sus caracteres y verifica autorizacion
 
 import csv
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Dict, List, Tuple
 from uuid import uuid4
 
@@ -9,7 +10,10 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from lector import cargar_foto, elegir_lectura, formatear_patente
+from lector import (
+    cargar_foto, corregir_perspectiva, elegir_lectura, formatear_patente,
+    girar_imagen_ampliada, recortar_con_margen
+)
 from registro import cargar_registro, verificar_patente
 
 CARPETA_PROYECTO = Path(__file__).resolve().parent
@@ -27,7 +31,7 @@ ZONA_ACCESO: tuple[float, float, float, float] | None = None
 COLUMNAS_LOG = [
     "Archivo", "Texto_OCR",
     "Patente_Detectada", "Patente_Registrada", "Conductor", "Tipo_Patente",
-    "Estado", "Coincidencia", "Confianza_YOLO", "Confianza_OCR", "Motivo"
+    "Estado"
 ]
 
 
@@ -48,28 +52,23 @@ def guardar_bitacora(filas):
 
 
 def fila_bitacora(nombre, resultado):
-    fila = {
+    return {
         "Archivo": nombre,
         "Texto_OCR": resultado.get("texto_ocr", ""),
         "Patente_Detectada": resultado.get("patente_detectada", ""),
         "Patente_Registrada": resultado.get("patente_registrada", ""),
         "Conductor": resultado.get("conductor", ""),
         "Tipo_Patente": resultado.get("tipo_patente", ""),
-        "Estado": resultado["estado"],
-        "Coincidencia": resultado.get("coincidencia", ""),
-        "Motivo": resultado.get("motivo", "")
+        "Estado": resultado["estado"]
     }
-    for columna, campo in [("Confianza_YOLO", "confianza_yolo"), ("Confianza_OCR", "confianza_ocr")]:
-        confianza = resultado.get(campo)
-        fila[columna] = "" if confianza is None else f"{confianza:.3f}".replace(".", ",")
-    return fila
 
 
 def filtrar_y_unificar_cajas(
     cajas_xyxy: List[List[float]],
     confianzas: List[float],
     ancho_img: int,
-    alto_img: int
+    alto_img: int,
+    cajas_inclinadas: List[Tuple[List[int], float]] | None = None
 ) -> List[Tuple[List[int], float]]:
     """
     Descarta falsos positivos por proporcion (aspect ratio) o baja confianza,
@@ -97,17 +96,17 @@ def filtrar_y_unificar_cajas(
         if w * h < 1200:
             continue
 
-        aspect = w / float(max(h, 1))
-        # Las patentes chilenas rectangulares tienen proporcion entre 1.3 y 5.5
-        if aspect < 1.3 or aspect > 5.5:
-            continue
-
-        # Descartar recortes que son demasiado pequenos respecto a la imagen completa
+        # Descartar recortes que son demasiado pequenos respecto a la imagen completa.
         area_img = ancho_img * alto_img
         if area_img > 0 and (w * h) / area_img < 0.00025:
             continue
 
-        cajas_filtradas.append(([x1, y1, x2, y2], conf_val))
+        proporcion = w / h
+        if 1.3 <= proporcion <= 5.5:
+            cajas_filtradas.append(([x1, y1, x2, y2], conf_val))
+        elif proporcion < 1.3 and conf_val >= 0.8 and cajas_inclinadas is not None:
+            # Solo intentar corregir cajas altas con suficiente respaldo de YOLO.
+            cajas_inclinadas.append(([x1, y1, x2, y2], conf_val))
 
     if not cajas_filtradas:
         return []
@@ -180,43 +179,57 @@ def dibujar_recuadro_con_etiqueta(
     cv2.rectangle(imagen, (x1, y1), (x2, y2), color_bgr, max(2, round(5 * factor)))
 
     fuente = cv2.FONT_HERSHEY_SIMPLEX
-    margen = max(3, round(7 * factor))
-    lineas = [(texto_linea1, 0.90 * factor, max(1, round(2 * factor)))]
+    textos = [(texto_linea1, 0.90, 2.0)]
     if texto_linea2:
-        lineas.append((texto_linea2, 0.72 * factor, max(1, round(1.6 * factor))))
+        textos.append((texto_linea2, 0.72, 1.6))
 
-    medidas = []
-    for texto, escala, grosor in lineas:
-        (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
-        medidas.append((ancho_texto, alto_texto, base))
+    # Medir la etiqueta antes de dibujarla, especialmente en fotos verticales.
+    ancho_maximo = ancho * 0.8
+    while True:
+        margen = max(2, round(7 * factor))
+        lineas = []
+        for texto, escala_base, grosor_base in textos:
+            escala = escala_base * factor
+            grosor = max(1, round(grosor_base * factor))
+            (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
+            lineas.append((texto, escala, grosor, ancho_texto, alto_texto, base))
 
-    ancho_fondo = max(medida[0] for medida in medidas) + 2 * margen
-    alto_fondo = sum(h + base + margen for _, h, base in medidas) + margen
-    bx = max(0, min(x1, ancho - ancho_fondo))
-    by = max(0, y1 - alto_fondo)
-    cv2.rectangle(imagen, (bx, by), (min(ancho - 1, bx + ancho_fondo), by + alto_fondo), color_bgr, -1)
+        ancho_fondo = max(linea[3] for linea in lineas) + 2 * margen
+        alto_fondo = sum(h + base + margen for _, _, _, _, h, base in lineas) + margen
+        ajuste = min(ancho_maximo / ancho_fondo, (alto - 1) / alto_fondo)
+        if ajuste >= 1:
+            break
+        factor *= ajuste * 0.98
+        if factor < 0.1:
+            return
+
+    bx = max(0, min(x1, ancho - ancho_fondo - 1))
+    by = y1 - alto_fondo if y1 >= alto_fondo else y2
+    by = max(0, min(by, alto - alto_fondo - 1))
+    cv2.rectangle(imagen, (bx, by), (bx + ancho_fondo, by + alto_fondo), color_bgr, -1)
 
     y = by + margen
-    for (texto, escala, grosor), (_, alto_texto, base) in zip(lineas, medidas):
+    for texto, escala, grosor, _, alto_texto, base in lineas:
         cv2.putText(imagen, texto, (bx + margen, y + alto_texto), fuente,
                     escala, (255, 255, 255), grosor, cv2.LINE_AA)
         y += alto_texto + base + margen
 
 
-def detectar_cajas(imagen, modelo):
+def detectar_cajas(imagen, modelo, cajas_inclinadas=None):
     alto, ancho = imagen.shape[:2]
     resultado = modelo.predict(source=imagen, conf=0.25, verbose=False)[0]
     cajas = resultado.boxes
     if cajas is None or len(cajas) == 0:
         return []
-    return filtrar_y_unificar_cajas(cajas.xyxy.tolist(), cajas.conf.tolist(), ancho, alto)
+    return filtrar_y_unificar_cajas(cajas.xyxy.tolist(), cajas.conf.tolist(), ancho, alto, cajas_inclinadas)
 
 
 def detectar_con_giro(imagen, modelo):
     alto, ancho = imagen.shape[:2]
-    cajas = detectar_cajas(imagen, modelo)
+    inclinadas = []
+    cajas = detectar_cajas(imagen, modelo, inclinadas)
     if cajas:
-        return imagen, cajas, None
+        return imagen, cajas, None, inclinadas
 
     # Si la foto esta muy inclinada, intentar de nuevo en los dos sentidos.
     for angulo in (-40, 40):
@@ -224,8 +237,29 @@ def detectar_con_giro(imagen, modelo):
         girada = cv2.warpAffine(imagen, giro, (ancho, alto))
         cajas = detectar_cajas(girada, modelo)
         if cajas:
-            return girada, cajas, cv2.invertAffineTransform(giro)
-    return imagen, [], None
+            return girada, cajas, cv2.invertAffineTransform(giro), inclinadas
+    return imagen, [], None, inclinadas
+
+
+def preparar_recortes(imagen, cajas):
+    alto, ancho = imagen.shape[:2]
+    recortes = []
+    for (x1, y1, x2, y2), confianza in cajas:
+        margen_x = int((x2 - x1) * 0.06)
+        margen_y = int((y2 - y1) * 0.04)
+        x1, y1 = max(0, x1 - margen_x), max(0, y1 - margen_y)
+        x2, y2 = min(ancho, x2 + margen_x), min(alto, y2 + margen_y)
+        recortes.append((imagen[y1:y2, x1:x2], (x1, y1, x2, y2), confianza))
+    return recortes
+
+
+def preparar_recortes_inclinados(imagen, cajas):
+    recortes = []
+    for caja, confianza in cajas:
+        rectificada = corregir_perspectiva(recortar_con_margen(imagen, caja))
+        if rectificada is not None:
+            recortes.append((rectificada, caja, confianza))
+    return recortes
 
 
 def verificar_lectura(lectura, caja, confianza_yolo):
@@ -273,31 +307,45 @@ def reconocer_patentes(imagen, modelo):
         x0, y0 = int(izquierda * ancho), int(arriba * alto)
         zona = imagen[y0:int(abajo * alto), x0:int(derecha * ancho)]
 
-    base, cajas, inversa = detectar_con_giro(zona, modelo)
+    base, cajas, inversa, inclinadas = detectar_con_giro(zona, modelo)
+    seleccion = elegir_lectura(preparar_recortes(base, cajas), base)
+    if inclinadas and (seleccion is None or seleccion[0]["estado"] != "LEIDA"):
+        corregida = elegir_lectura(preparar_recortes_inclinados(zona, inclinadas), rectificados=True)
+        if corregida and (seleccion is None or corregida[0]["estado"] == "LEIDA"
+                          or (corregida[0]["patente"] and not seleccion[0]["patente"])):
+            seleccion = corregida
+            inversa = None
+            lectura = seleccion[0]
+            lectura["motivo"] = ". ".join(filter(None, ("Recorte corregido por perspectiva", lectura["motivo"])))
 
-    if not cajas:
+    if seleccion is None:
+        # Ultimo intento, con espacio extra para que el giro no corte la patente.
+        for angulo in (-45, 45):
+            girada, giro = girar_imagen_ampliada(zona, angulo)
+            cajas = detectar_cajas(girada, modelo)
+            seleccion = elegir_lectura(preparar_recortes(girada, cajas), girada)
+            if seleccion is not None:
+                inversa = cv2.invertAffineTransform(giro)
+                lectura = seleccion[0]
+                motivo = f"Deteccion con giro de {angulo:+d} grados en lienzo ampliado"
+                lectura["motivo"] = ". ".join(filter(None, (motivo, lectura["motivo"])))
+                break
+
+    if seleccion is None:
         texto = "SIN PATENTE DETECTADA"
         fuente = cv2.FONT_HERSHEY_SIMPLEX
         escala = ancho / 650
         grosor = max(1, round(2 * escala))
         margen = max(3, round(12 * escala))
-        (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
+        (ancho_texto, alto_texto), linea_base = cv2.getTextSize(texto, fuente, escala, grosor)
         cv2.rectangle(anotada, (margen, margen),
-                      (ancho_texto + 3 * margen, alto_texto + base + 3 * margen),
+                      (ancho_texto + 3 * margen, alto_texto + linea_base + 3 * margen),
                       (30, 30, 30), -1)
         cv2.putText(anotada, texto, (2 * margen, alto_texto + 2 * margen),
                     fuente, escala, (255, 255, 255), grosor, cv2.LINE_AA)
         return anotada, {"estado": "SIN DETECCION", "motivo": "No quedaron cajas de patente"}
 
-    cajas_con_margen = []
-    for (x1, y1, x2, y2), confianza in cajas:
-        margen_x = int((x2 - x1) * 0.06)
-        margen_y = int((y2 - y1) * 0.04)
-        x1, y1 = max(0, x1 - margen_x), max(0, y1 - margen_y)
-        x2, y2 = min(base.shape[1], x2 + margen_x), min(base.shape[0], y2 + margen_y)
-        cajas_con_margen.append(((x1, y1, x2, y2), confianza))
-
-    lectura, (x1, y1, x2, y2), confianza = elegir_lectura(base, cajas_con_margen)
+    lectura, (x1, y1, x2, y2), confianza = seleccion
     if inversa is not None:
         esquinas = np.array([[(x1, y1), (x2, y1), (x1, y2), (x2, y2)]], dtype=float)
         puntos = cv2.transform(esquinas, inversa)[0]
@@ -436,13 +484,16 @@ def main() -> None:
     filas_log = []
     lista_galeria = []
 
+    inicio_lote = perf_counter()
     for i, archivo in enumerate(archivos, start=1):
         print(f"[{i}/{len(archivos)}] Procesando: {archivo.name}")
 
+        inicio_foto = perf_counter()
         anotada, resultado = procesar_archivo_foto(archivo, modelo)
         estado = resultado["estado"]
         patente = resultado.get("patente_detectada", "") or resultado.get("texto_ocr", "")
-        print(f"  -> [{estado}] {patente}")
+        duracion = f"{perf_counter() - inicio_foto:.2f}".replace(".", ",")
+        print(f"  -> [{estado}] {patente} ({duracion} s)")
         filas_log.append(fila_bitacora(archivo.name, resultado))
         if anotada is not None:
             lista_galeria.append({
@@ -458,6 +509,8 @@ def main() -> None:
 
     print("\n" + "=" * 60)
     print(" PROCESAMIENTO POR LOTES COMPLETADO ")
+    duracion = f"{perf_counter() - inicio_lote:.2f}".replace(".", ",")
+    print(f"Tiempo de procesamiento: {duracion} s")
     print(f"• Resultados guardados en: {CARPETA_SALIDAS}")
     print(f"• Registro de auditoria CSV: {RUTA_LOG_ACCESOS}")
     print("=" * 60)
