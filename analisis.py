@@ -5,6 +5,7 @@ from pathlib import Path
 
 import matplotlib
 
+# guarda los graficos como imagnes sin abrir ventanas
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
@@ -24,16 +25,18 @@ CLASIFICACION = {
     "ERROR ARCHIVO": "Error de archivo",
 }
 
-
 def leer_corrida():
     resultados = {}
     with BITACORA.open(encoding="utf-8-sig", newline="") as archivo:
-        lector = csv.DictReader(archivo)
-        if not {"Archivo", "Estado"}.issubset(lector.fieldnames or []):
+        # usa los encabezados del csv como nombres de las columnas
+        filas = csv.DictReader(archivo)
+        columnas = filas.fieldnames or []
+        if "Archivo" not in columnas or "Estado" not in columnas:
             raise ValueError("La bitacora debe tener las columnas Archivo y Estado.")
-        for fila in lector:
+        for fila in filas:
             nombre = (fila["Archivo"] or "").strip()
             estado = (fila["Estado"] or "").strip().upper()
+            # cada foto debe aparecer una sola vez y llevar solo su nombre
             if not nombre or Path(nombre).name != nombre or nombre in resultados:
                 raise ValueError(f"Nombre de foto invalido o repetido: {nombre}")
             if estado not in CLASIFICACION:
@@ -41,49 +44,58 @@ def leer_corrida():
             resultados[nombre] = {
                 "estado": CLASIFICACION[estado],
                 "estado_bitacora": estado,
+                # la columna motivo solo aparece en archivos anteriores
                 "motivo": fila.get("Motivo") or "",
             }
     if not resultados:
         raise ValueError("La bitacora no contiene fotos procesadas.")
     return resultados
 
-
 def resumir(resultados):
-    conteo: dict[str, int] = dict.fromkeys(ESTADOS + ESTADOS_ACCESO, 0)
+    conteo = {}
+    for estado in ESTADOS + ESTADOS_ACCESO:
+        conteo[estado] = 0
+
     for datos in resultados.values():
         conteo[datos["estado"]] += 1
+        # una lectura confirmada puede ser autorizada o no autorizada
         estado_bitacora = datos["estado_bitacora"]
         if estado_bitacora in ESTADOS_ACCESO:
             conteo[estado_bitacora] += 1
 
     conteo["Total"] = len(resultados)
-    # Incluso una caja ilegible cuenta como deteccion.
+    # una patente detectada cuenta aunque el texto quede ilegible o sin confirmar
     conteo["Detectada"] = conteo["Confirmada"] + conteo["No confirmada"] + conteo["Ilegible"]
     return conteo
 
-
 def porcentaje(cantidad, total):
-    return f"{100 * cantidad / total:.1f}".replace(".", ",") + " %"
-
+    valor = 100 * cantidad / total
+    return f"{valor:.1f}".replace(".", ",") + " %"
 
 def mostrar_resumen(conteo, version):
     total = conteo["Total"]
+    detectadas = conteo["Detectada"]
+    confirmadas = conteo["Confirmada"]
     print(f"\nVersion {version} ({total} fotos)")
-    for indicador, etiqueta in (("Detectada", "Detecciones"), ("Confirmada", "Lecturas confirmadas")):
-        cantidad = conteo[indicador]
-        print(f"  {etiqueta}: {cantidad}/{total} ({porcentaje(cantidad, total)})")
+    print(f"  Detecciones: {detectadas}/{total} ({porcentaje(detectadas, total)})")
+    print(f"  Lecturas confirmadas: {confirmadas}/{total} ({porcentaje(confirmadas, total)})")
     for estado in ESTADOS[1:]:
         print(f"  {estado}: {conteo[estado]}")
-
 
 def graficar_deteccion(conteo, version, ruta):
     figura, eje = plt.subplots(figsize=(7, 4), layout="constrained")
     total = conteo["Total"]
     cantidades = [conteo["Detectada"], conteo["Confirmada"]]
-    tasas = [100 * cantidad / total for cantidad in cantidades]
-    barras = eje.bar(["Patentes detectadas", "Lecturas confirmadas"], tasas, 0.55,
+    valores = []
+    etiquetas = []
+    for cantidad in cantidades:
+        valores.append(100 * cantidad / total)
+        etiquetas.append(porcentaje(cantidad, total))
+
+    barras = eje.bar(["Patentes detectadas", "Lecturas confirmadas"], valores, 0.55,
                      color="#176a91")
-    eje.bar_label(barras, labels=[porcentaje(c, total) for c in cantidades], padding=3)
+    eje.bar_label(barras, labels=etiquetas, padding=3)
+    # dejar espacio sobre el 100 por ciento para el texto de las barras
     eje.set_ylim(0, 110)
     eje.set_yticks(range(0, 101, 20))
     eje.set_ylabel("Porcentaje de fotos")
@@ -93,7 +105,6 @@ def graficar_deteccion(conteo, version, ruta):
     figura.savefig(ruta, dpi=160)
     plt.close(figura)
 
-
 def graficar_estados(conteo, version, ruta):
     figura, eje = plt.subplots(figsize=(7, 4), layout="constrained")
     colores = ("#287b61", "#d49b39", "#68788d", "#ad5b55", "#56505d")
@@ -102,12 +113,12 @@ def graficar_estados(conteo, version, ruta):
     eje.bar_label(barras, padding=4)
     eje.set_xlim(0, max(cantidades) * 1.15)
     eje.invert_yaxis()
+    # el eje muestra cantidades de fotos, por eso se usan valores enteros
     eje.xaxis.set_major_locator(MaxNLocator(integer=True))
     eje.set_xlabel("Cantidad de fotos")
     eje.set_title(f"Version {version} - Estados de la corrida ({conteo['Total']} fotos)")
     figura.savefig(ruta, dpi=160)
     plt.close(figura)
-
 
 def graficar_autorizacion(conteo, version, ruta):
     figura, eje = plt.subplots(figsize=(7, 4), layout="constrained")
@@ -124,7 +135,6 @@ def graficar_autorizacion(conteo, version, ruta):
     figura.savefig(ruta, dpi=160)
     plt.close(figura)
 
-
 def crear_carpeta_version():
     CARPETA_ANALISIS.mkdir(parents=True, exist_ok=True)
     versiones = []
@@ -140,15 +150,16 @@ def crear_carpeta_version():
         try:
             carpeta.mkdir()
         except FileExistsError:
+            # probar el numero sigiente si otra corrida ya creo esta carpeta
             version += 1
         else:
             return version, carpeta
-
 
 def analizar():
     resultados = leer_corrida()
     conteo = resumir(resultados)
     version, carpeta = crear_carpeta_version()
+    # cada nombre de archivo va junto a la funcion que guarda su grafico
     graficos = (
         ("deteccion_lectura.png", graficar_deteccion),
         ("estados_corrida.png", graficar_estados),
@@ -158,7 +169,7 @@ def analizar():
         for nombre, graficar in graficos:
             graficar(conteo, version, carpeta / nombre)
     except Exception:
-        # Descartar una version incompleta si falla la escritura de los graficos.
+        # descartar una version incompleta si falla la escritura de los graficos
         for nombre, _ in graficos:
             (carpeta / nombre).unlink(missing_ok=True)
         carpeta.rmdir()
@@ -175,7 +186,6 @@ def analizar():
     for nombre, _ in graficos:
         print(f"  {nombre}")
     print("Los conteos representan estados del programa. La exactitud requiere patentes de referencia.")
-
 
 if __name__ == "__main__":
     try:

@@ -1,4 +1,4 @@
-# Detecta patentes en fotos, lee sus caracteres y verifica autorizacion
+# detecta patentes en fotos, lee sus caracteres y verifica la autorizacion
 
 import csv
 from pathlib import Path
@@ -25,8 +25,8 @@ RUTA_LOG_ACCESOS = CARPETA_SALIDAS / "registro_accesos.csv"
 EXTENSIONES_FOTOS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic"}
 
 
-# None revisa toda la imagen. Para una camara fija se puede indicar
-# (izquierda, arriba, derecha, abajo) como fracciones entre 0 y 1.
+# por defecto se revisa toda la foto
+# para una camara fija se puede indicar izquierda, arriba, derecha y abajo entre 0 y 1
 ZONA_ACCESO: tuple[float, float, float, float] | None = None
 COLUMNAS_LOG = [
     "Archivo", "Texto_OCR",
@@ -34,12 +34,11 @@ COLUMNAS_LOG = [
     "Estado"
 ]
 
-
 def guardar_bitacora(filas):
     CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
     temporal = RUTA_LOG_ACCESOS.with_name(f"registro_accesos_{uuid4().hex}.tmp")
 
-    # Reemplazar el CSV completo cuando la nueva bitacora ya esta escrita.
+    # escribe primero un archivo temporal para evitar dejar un csv a medias
     try:
         with temporal.open("w", encoding="utf-8-sig", newline="") as archivo:
             escritor = csv.DictWriter(archivo, fieldnames=COLUMNAS_LOG)
@@ -49,7 +48,6 @@ def guardar_bitacora(filas):
     finally:
         if temporal.exists():
             temporal.unlink()
-
 
 def fila_bitacora(nombre, resultado):
     return {
@@ -62,7 +60,6 @@ def fila_bitacora(nombre, resultado):
         "Estado": resultado["estado"]
     }
 
-
 def filtrar_y_unificar_cajas(
     cajas_xyxy: List[List[float]],
     confianzas: List[float],
@@ -70,95 +67,83 @@ def filtrar_y_unificar_cajas(
     alto_img: int,
     cajas_inclinadas: List[Tuple[List[int], float]] | None = None
 ) -> List[Tuple[List[int], float]]:
-    """
-    Descarta falsos positivos por proporcion (aspect ratio) o baja confianza,
-    y unifica cajas solapadas que pertenecen a una misma patente.
-    """
     cajas_filtradas: List[Tuple[List[int], float]] = []
+    area_imagen = ancho_img * alto_img
 
-    for box, conf in zip(cajas_xyxy, confianzas):
-        conf_val = float(conf)
-        if conf_val < 0.35:
+    for coordenadas, confianza in zip(cajas_xyxy, confianzas):
+        confianza = float(confianza)
+        if confianza < 0.35:
             continue
 
-        x1 = max(0, int(box[0]))
-        y1 = max(0, int(box[1]))
-        x2 = min(ancho_img, int(box[2]))
-        y2 = min(alto_img, int(box[3]))
+        x1 = max(0, int(coordenadas[0]))
+        y1 = max(0, int(coordenadas[1]))
+        x2 = min(ancho_img, int(coordenadas[2]))
+        y2 = min(alto_img, int(coordenadas[3]))
 
-        w = x2 - x1
-        h = y2 - y1
+        ancho_caja = x2 - x1
+        alto_caja = y2 - y1
 
-        if w < 35 or h < 15:
+        if ancho_caja < 35 or alto_caja < 15:
             continue
 
-        # Descartar recortes muy pequeños en terminos de area absoluta (falsos positivos lejanos)
-        if w * h < 1200:
+        # descarta cajas pequeñas por su area y por el espacio que ocupan en la foto
+        area_caja = ancho_caja * alto_caja
+        if area_caja < 1200:
+            continue
+        if area_imagen > 0 and area_caja / area_imagen < 0.00025:
             continue
 
-        # Descartar recortes que son demasiado pequenos respecto a la imagen completa.
-        area_img = ancho_img * alto_img
-        if area_img > 0 and (w * h) / area_img < 0.00025:
-            continue
-
-        proporcion = w / h
+        proporcion = ancho_caja / alto_caja
+        caja = [x1, y1, x2, y2]
         if 1.3 <= proporcion <= 5.5:
-            cajas_filtradas.append(([x1, y1, x2, y2], conf_val))
-        elif proporcion < 1.3 and conf_val >= 0.8 and cajas_inclinadas is not None:
-            # Solo intentar corregir cajas altas con suficiente respaldo de YOLO.
-            cajas_inclinadas.append(([x1, y1, x2, y2], conf_val))
+            cajas_filtradas.append((caja, confianza))
+        elif proporcion < 1.3 and confianza >= 0.8 and cajas_inclinadas is not None:
+            # una caja alta con buena confianza puede corresponder a una patente inclinada
+            cajas_inclinadas.append((caja, confianza))
 
-    if not cajas_filtradas:
-        return []
+    return unificar_cajas(cajas_filtradas)
 
-    # Unificar cajas fuertemente solapadas (mismo vehiculo / patente detectada en fragmentos)
+def unificar_cajas(cajas):
     cajas_unificadas: List[Tuple[List[int], float]] = []
-    usadas = [False] * len(cajas_filtradas)
+    usadas = [False] * len(cajas)
 
-    for i in range(len(cajas_filtradas)):
-        if usadas[i]:
+    for indice, (caja, confianza) in enumerate(cajas):
+        if usadas[indice]:
             continue
 
-        caja_a, conf_a = cajas_filtradas[i]
-        xa1, ya1, xa2, ya2 = caja_a
-        conf_max = conf_a
-        usadas[i] = True
+        x1, y1, x2, y2 = caja
+        confianza_maxima = confianza
+        usadas[indice] = True
 
-        for j in range(i + 1, len(cajas_filtradas)):
-            if usadas[j]:
+        for otro_indice in range(indice + 1, len(cajas)):
+            if usadas[otro_indice]:
                 continue
 
-            caja_b, conf_b = cajas_filtradas[j]
-            xb1, yb1, xb2, yb2 = caja_b
+            otra_caja, otra_confianza = cajas[otro_indice]
+            otro_x1, otro_y1, otro_x2, otro_y2 = otra_caja
+            ancho_comun = max(0, min(x2, otro_x2) - max(x1, otro_x1))
+            alto_comun = max(0, min(y2, otro_y2) - max(y1, otro_y1))
+            area_comun = ancho_comun * alto_comun
 
-            inter_x1 = max(xa1, xb1)
-            inter_y1 = max(ya1, yb1)
-            inter_x2 = min(xa2, xb2)
-            inter_y2 = min(ya2, yb2)
+            # compara la parte compartida con el area total y con la caja mas pequeña
+            area_caja = (x2 - x1) * (y2 - y1)
+            area_otra_caja = (otro_x2 - otro_x1) * (otro_y2 - otro_y1)
+            area_total = area_caja + area_otra_caja - area_comun
+            area_menor = min(area_caja, area_otra_caja)
+            parte_del_total = area_comun / max(area_total, 1)
+            parte_de_la_menor = area_comun / max(area_menor, 1)
 
-            inter_w = max(0, inter_x2 - inter_x1)
-            inter_h = max(0, inter_y2 - inter_y1)
-            area_inter = inter_w * inter_h
+            if parte_del_total > 0.30 or parte_de_la_menor > 0.45:
+                x1 = min(x1, otro_x1)
+                y1 = min(y1, otro_y1)
+                x2 = max(x2, otro_x2)
+                y2 = max(y2, otro_y2)
+                confianza_maxima = max(confianza_maxima, otra_confianza)
+                usadas[otro_indice] = True
 
-            area_a = (xa2 - xa1) * (ya2 - ya1)
-            area_b = (xb2 - xb1) * (yb2 - yb1)
-            area_union = area_a + area_b - area_inter
-
-            iou = area_inter / float(max(area_union, 1))
-            solape_min = area_inter / float(max(min(area_a, area_b), 1))
-
-            if iou > 0.30 or solape_min > 0.45:
-                xa1 = min(xa1, xb1)
-                ya1 = min(ya1, yb1)
-                xa2 = max(xa2, xb2)
-                ya2 = max(ya2, yb2)
-                conf_max = max(conf_max, conf_b)
-                usadas[j] = True
-
-        cajas_unificadas.append(([xa1, ya1, xa2, ya2], conf_max))
+        cajas_unificadas.append(([x1, y1, x2, y2], confianza_maxima))
 
     return cajas_unificadas
-
 
 def dibujar_recuadro_con_etiqueta(
     imagen: Any,
@@ -170,11 +155,8 @@ def dibujar_recuadro_con_etiqueta(
     texto_linea2: str,
     color_bgr: Tuple[int, int, int]
 ) -> None:
-    """
-    Dibuja un rectangulo alrededor de la patente y una pancarta con texto de alta legibilidad.
-    """
     alto, ancho = imagen.shape[:2]
-    # Conservar el grosor y la altura del texto al reducir la imagen en pantalla.
+    # adapta el grosor y el tamaño del texto a la resolucion de la foto
     factor = max(0.45, ancho / 1200, alto / 700)
     cv2.rectangle(imagen, (x1, y1), (x2, y2), color_bgr, max(2, round(5 * factor)))
 
@@ -183,19 +165,22 @@ def dibujar_recuadro_con_etiqueta(
     if texto_linea2:
         textos.append((texto_linea2, 0.72, 1.6))
 
-    # Medir la etiqueta antes de dibujarla, especialmente en fotos verticales.
+    # reduce el texto si la etiqueta no cabe dentro de la foto
     ancho_maximo = ancho * 0.8
     while True:
         margen = max(2, round(7 * factor))
         lineas = []
+        ancho_fondo = 0
+        alto_fondo = margen
         for texto, escala_base, grosor_base in textos:
             escala = escala_base * factor
             grosor = max(1, round(grosor_base * factor))
             (ancho_texto, alto_texto), base = cv2.getTextSize(texto, fuente, escala, grosor)
-            lineas.append((texto, escala, grosor, ancho_texto, alto_texto, base))
+            lineas.append((texto, escala, grosor, alto_texto, base))
+            ancho_fondo = max(ancho_fondo, ancho_texto)
+            alto_fondo += alto_texto + base + margen
 
-        ancho_fondo = max(linea[3] for linea in lineas) + 2 * margen
-        alto_fondo = sum(h + base + margen for _, _, _, _, h, base in lineas) + margen
+        ancho_fondo += 2 * margen
         ajuste = min(ancho_maximo / ancho_fondo, (alto - 1) / alto_fondo)
         if ajuste >= 1:
             break
@@ -203,17 +188,18 @@ def dibujar_recuadro_con_etiqueta(
         if factor < 0.1:
             return
 
-    bx = max(0, min(x1, ancho - ancho_fondo - 1))
-    by = y1 - alto_fondo if y1 >= alto_fondo else y2
-    by = max(0, min(by, alto - alto_fondo - 1))
-    cv2.rectangle(imagen, (bx, by), (bx + ancho_fondo, by + alto_fondo), color_bgr, -1)
+    x_etiqueta = max(0, min(x1, ancho - ancho_fondo - 1))
+    # usa el espacio de abajo si la etiqueta no cabe arriba de la patente
+    y_etiqueta = y1 - alto_fondo if y1 >= alto_fondo else y2
+    y_etiqueta = max(0, min(y_etiqueta, alto - alto_fondo - 1))
+    esquina_etiqueta = (x_etiqueta + ancho_fondo, y_etiqueta + alto_fondo)
+    cv2.rectangle(imagen, (x_etiqueta, y_etiqueta), esquina_etiqueta, color_bgr, -1)
 
-    y = by + margen
-    for texto, escala, grosor, _, alto_texto, base in lineas:
-        cv2.putText(imagen, texto, (bx + margen, y + alto_texto), fuente,
+    y = y_etiqueta + margen
+    for texto, escala, grosor, alto_texto, base in lineas:
+        cv2.putText(imagen, texto, (x_etiqueta + margen, y + alto_texto), fuente,
                     escala, (255, 255, 255), grosor, cv2.LINE_AA)
         y += alto_texto + base + margen
-
 
 def detectar_cajas(imagen, modelo, cajas_inclinadas=None):
     alto, ancho = imagen.shape[:2]
@@ -223,7 +209,6 @@ def detectar_cajas(imagen, modelo, cajas_inclinadas=None):
         return []
     return filtrar_y_unificar_cajas(cajas.xyxy.tolist(), cajas.conf.tolist(), ancho, alto, cajas_inclinadas)
 
-
 def detectar_con_giro(imagen, modelo):
     alto, ancho = imagen.shape[:2]
     inclinadas = []
@@ -231,7 +216,7 @@ def detectar_con_giro(imagen, modelo):
     if cajas:
         return imagen, cajas, None, inclinadas
 
-    # Si la foto esta muy inclinada, intentar de nuevo en los dos sentidos.
+    # si es necesario se prueba un giro en cada sentido
     for angulo in (-40, 40):
         giro = cv2.getRotationMatrix2D((ancho / 2, alto / 2), angulo, 1)
         girada = cv2.warpAffine(imagen, giro, (ancho, alto))
@@ -239,7 +224,6 @@ def detectar_con_giro(imagen, modelo):
         if cajas:
             return girada, cajas, cv2.invertAffineTransform(giro), inclinadas
     return imagen, [], None, inclinadas
-
 
 def preparar_recortes(imagen, cajas):
     alto, ancho = imagen.shape[:2]
@@ -252,7 +236,6 @@ def preparar_recortes(imagen, cajas):
         recortes.append((imagen[y1:y2, x1:x2], (x1, y1, x2, y2), confianza))
     return recortes
 
-
 def preparar_recortes_inclinados(imagen, cajas):
     recortes = []
     for caja, confianza in cajas:
@@ -260,7 +243,6 @@ def preparar_recortes_inclinados(imagen, cajas):
         if rectificada is not None:
             recortes.append((rectificada, caja, confianza))
     return recortes
-
 
 def verificar_lectura(lectura, caja, confianza_yolo):
     patente = lectura["patente"]
@@ -280,7 +262,7 @@ def verificar_lectura(lectura, caja, confianza_yolo):
         "conductor": ""
     }
 
-    # La lista de autorizados se consulta solo despues de decidir la lectura.
+    # el acceso solo se revisa cuando la lectura esta confirmada
     if resultado["estado"] == "LEIDA":
         autorizado, detalle = verificar_patente(patente)
         estado = "AUTORIZADO" if autorizado else "NO AUTORIZADO"
@@ -296,30 +278,34 @@ def verificar_lectura(lectura, caja, confianza_yolo):
 
     return resultado
 
-
 def reconocer_patentes(imagen, modelo):
     alto, ancho = imagen.shape[:2]
     anotada = imagen.copy()
-    x0, y0 = 0, 0
+    inicio_x, inicio_y = 0, 0
     zona = imagen
     if ZONA_ACCESO is not None:
         izquierda, arriba, derecha, abajo = ZONA_ACCESO
-        x0, y0 = int(izquierda * ancho), int(arriba * alto)
-        zona = imagen[y0:int(abajo * alto), x0:int(derecha * ancho)]
+        inicio_x, inicio_y = int(izquierda * ancho), int(arriba * alto)
+        zona = imagen[inicio_y:int(abajo * alto), inicio_x:int(derecha * ancho)]
 
     base, cajas, inversa, inclinadas = detectar_con_giro(zona, modelo)
-    seleccion = elegir_lectura(preparar_recortes(base, cajas), base)
+    recortes = preparar_recortes(base, cajas)
+    seleccion = elegir_lectura(recortes, base)
     if inclinadas and (seleccion is None or seleccion[0]["estado"] != "LEIDA"):
-        corregida = elegir_lectura(preparar_recortes_inclinados(zona, inclinadas), rectificados=True)
-        if corregida and (seleccion is None or corregida[0]["estado"] == "LEIDA"
-                          or (corregida[0]["patente"] and not seleccion[0]["patente"])):
-            seleccion = corregida
-            inversa = None
-            lectura = seleccion[0]
-            lectura["motivo"] = ". ".join(filter(None, ("Recorte corregido por perspectiva", lectura["motivo"])))
+        recortes_inclinados = preparar_recortes_inclinados(zona, inclinadas)
+        corregida = elegir_lectura(recortes_inclinados, rectificados=True)
+        if corregida is not None:
+            lectura_corregida = corregida[0]
+            tiene_patente = bool(lectura_corregida["patente"])
+            if (seleccion is None or lectura_corregida["estado"] == "LEIDA"
+                    or (tiene_patente and not seleccion[0]["patente"])):
+                seleccion = corregida
+                inversa = None
+                motivos = ("Recorte corregido por perspectiva", lectura_corregida["motivo"])
+                lectura_corregida["motivo"] = ". ".join(filter(None, motivos))
 
     if seleccion is None:
-        # Ultimo intento, con espacio extra para que el giro no corte la patente.
+        # el ultimo intento deja espacio extra para que el giro no corte la patente
         for angulo in (-45, 45):
             girada, giro = girar_imagen_ampliada(zona, angulo)
             cajas = detectar_cajas(girada, modelo)
@@ -347,11 +333,16 @@ def reconocer_patentes(imagen, modelo):
 
     lectura, (x1, y1, x2, y2), confianza = seleccion
     if inversa is not None:
+        # devuelve las esquinas a la posicion que tenian antes del giro
         esquinas = np.array([[(x1, y1), (x2, y1), (x1, y2), (x2, y2)]], dtype=float)
         puntos = cv2.transform(esquinas, inversa)[0]
         x1, y1 = puntos.min(axis=0).astype(int)
         x2, y2 = puntos.max(axis=0).astype(int)
-    caja = (max(0, x1 + x0), max(0, y1 + y0), min(ancho, x2 + x0), min(alto, y2 + y0))
+    # desplaza la caja si solo se reviso una zona de la foto
+    caja = (
+        max(0, x1 + inicio_x), max(0, y1 + inicio_y),
+        min(ancho, x2 + inicio_x), min(alto, y2 + inicio_y)
+    )
     resultado = verificar_lectura(lectura, caja, confianza)
 
     estado = resultado["estado"]
@@ -365,7 +356,6 @@ def reconocer_patentes(imagen, modelo):
     dibujar_recuadro_con_etiqueta(anotada, *caja, titulo, subtitulo, colores[estado])
 
     return anotada, resultado
-
 
 def procesar_archivo_foto(ruta_archivo, modelo):
     imagen = cargar_foto(ruta_archivo)
@@ -387,21 +377,19 @@ def procesar_archivo_foto(ruta_archivo, modelo):
         resultado["motivo"] = ". ".join(filter(None, (resultado["motivo"], aviso)))
     return anotada, resultado
 
-
 def mostrar_galeria(lista_galeria: List[Dict[str, Any]]) -> None:
-    """
-    Abre una galeria visual interactiva al final del procesamiento por lotes:
-    - Tecla [A] o [Flecha Izquierda]: Imagen anterior
-    - Tecla [D] o [Flecha Derecha]: Imagen siguiente
-    - Tecla [Q] o [ESC]: Cerrar galeria
-    """
     if not lista_galeria:
         print("\nNo hay imagenes procesadas para mostrar en la galeria.")
         return
 
     total = len(lista_galeria)
-    idx = 0
+    indice = 0
     nombre_ventana = "Galeria de control de acceso"
+
+    # las flechas tienen codigos distintos en windows y linux
+    teclas_anterior = (ord("a"), ord("A"), 2424832, 81)
+    teclas_siguiente = (ord("d"), ord("D"), 2555904, 83)
+    teclas_cerrar = (ord("q"), ord("Q"), 27)
 
     cv2.namedWindow(nombre_ventana, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(nombre_ventana, 1200, 750)
@@ -415,42 +403,39 @@ def mostrar_galeria(lista_galeria: List[Dict[str, Any]]) -> None:
     print("=" * 60)
 
     while True:
-        item = lista_galeria[idx]
-        imagen = item["imagen"]
+        foto = lista_galeria[indice]
+        imagen = foto["imagen"]
         alto, ancho = imagen.shape[:2]
         escala = min(1200 / ancho, 700 / alto)
         interpolacion = cv2.INTER_AREA if escala < 1 else cv2.INTER_LINEAR
-        vista = cv2.resize(imagen, (max(1, round(ancho * escala)), max(1, round(alto * escala))),
-                           interpolation=interpolacion)
+        medidas_vista = (max(1, round(ancho * escala)), max(1, round(alto * escala)))
+        vista = cv2.resize(imagen, medidas_vista, interpolation=interpolacion)
 
-        # Agregar el banner a la vista ya escalada, debajo de la foto.
         vista = cv2.copyMakeBorder(vista, 0, 50, 0, 0, cv2.BORDER_CONSTANT, value=(40, 40, 40))
-        texto = f"[{idx + 1}/{total}] {item['nombre_archivo']}"
+        texto = f"[{indice + 1}/{total}] {foto['nombre_archivo']}"
         cv2.putText(vista, texto, (15, vista.shape[0] - 17), cv2.FONT_HERSHEY_SIMPLEX,
                     0.75, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.imshow(nombre_ventana, vista)
 
         tecla = cv2.waitKeyEx(50)
 
-        # Si el usuario cerro la ventana con la 'X'
+        # termina el ciclo si se cierra la ventana
         try:
             if cv2.getWindowProperty(nombre_ventana, cv2.WND_PROP_VISIBLE) < 1:
                 break
         except Exception:
             break
 
-        if tecla in (ord("q"), ord("Q"), 27):
+        if tecla in teclas_cerrar:
             break
-        # Flecha izquierda (Windows: 2424832, Linux: 81) o tecla 'A'
-        elif tecla in (ord("a"), ord("A"), 2424832, 81):
-            idx = (idx - 1) % total
-        # Flecha derecha (Windows: 2555904, Linux: 83) o tecla 'D'
-        elif tecla in (ord("d"), ord("D"), 2555904, 83):
-            idx = (idx + 1) % total
+        # al llegar a un extremo de la lista se vuelve al otro
+        elif tecla in teclas_anterior:
+            indice = (indice - 1) % total
+        elif tecla in teclas_siguiente:
+            indice = (indice + 1) % total
 
     cv2.destroyAllWindows()
     print("Galeria cerrada correctamente.")
-
 
 def main() -> None:
     print("=" * 60)
@@ -462,13 +447,13 @@ def main() -> None:
         return
 
     CARPETA_VEHICULOS.mkdir(parents=True, exist_ok=True)
-    archivos = [
-        f for f in sorted(CARPETA_VEHICULOS.iterdir())
-        if f.is_file() and f.suffix.lower() in EXTENSIONES_FOTOS
-    ]
+    archivos = []
+    for archivo in sorted(CARPETA_VEHICULOS.iterdir()):
+        if archivo.is_file() and archivo.suffix.lower() in EXTENSIONES_FOTOS:
+            archivos.append(archivo)
 
     if not archivos:
-        print(f"\nNo se encontraron fotos en la carpeta:")
+        print("\nNo se encontraron fotos en la carpeta:")
         print(f"  {CARPETA_VEHICULOS}")
         print("Agrega archivos a esa carpeta y vuelve a ejecutar el programa.")
         return
@@ -481,12 +466,12 @@ def main() -> None:
 
     cargar_registro(forzar_recarga=True)
     CARPETA_SALIDAS.mkdir(parents=True, exist_ok=True)
-    filas_log = []
+    filas_bitacora = []
     lista_galeria = []
 
     inicio_lote = perf_counter()
-    for i, archivo in enumerate(archivos, start=1):
-        print(f"[{i}/{len(archivos)}] Procesando: {archivo.name}")
+    for numero, archivo in enumerate(archivos, start=1):
+        print(f"[{numero}/{len(archivos)}] Procesando: {archivo.name}")
 
         inicio_foto = perf_counter()
         anotada, resultado = procesar_archivo_foto(archivo, modelo)
@@ -494,7 +479,7 @@ def main() -> None:
         patente = resultado.get("patente_detectada", "") or resultado.get("texto_ocr", "")
         duracion = f"{perf_counter() - inicio_foto:.2f}".replace(".", ",")
         print(f"  -> [{estado}] {patente} ({duracion} s)")
-        filas_log.append(fila_bitacora(archivo.name, resultado))
+        filas_bitacora.append(fila_bitacora(archivo.name, resultado))
         if anotada is not None:
             lista_galeria.append({
                 "nombre_archivo": archivo.name,
@@ -502,7 +487,7 @@ def main() -> None:
             })
 
     try:
-        guardar_bitacora(filas_log)
+        guardar_bitacora(filas_bitacora)
     except PermissionError:
         print(f"No se pudo reemplazar {RUTA_LOG_ACCESOS}. Si esta abierto en Excel, cierralo y vuelve a correr el programa.")
         return
@@ -511,14 +496,12 @@ def main() -> None:
     print(" PROCESAMIENTO POR LOTES COMPLETADO ")
     duracion = f"{perf_counter() - inicio_lote:.2f}".replace(".", ",")
     print(f"Tiempo de procesamiento: {duracion} s")
-    print(f"• Resultados guardados en: {CARPETA_SALIDAS}")
-    print(f"• Registro de auditoria CSV: {RUTA_LOG_ACCESOS}")
+    print(f"Resultados guardados en: {CARPETA_SALIDAS}")
+    print(f"Registro de accesos: {RUTA_LOG_ACCESOS}")
     print("=" * 60)
 
-    # Abrir la galeria interactiva al final con todas las imagenes procesadas
     if lista_galeria:
         mostrar_galeria(lista_galeria)
-
 
 if __name__ == "__main__":
     main()

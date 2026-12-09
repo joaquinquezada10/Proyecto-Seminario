@@ -14,12 +14,12 @@ import easyocr
 import torch
 from ultralytics import YOLO
 
-# Directorio local para almacenar y cargar los modelos de EasyOCR sin problemas de permisos
+# usa los modelos ocr guardados dentro del proyecto
 CARPETA = Path(__file__).resolve().parent
 RUTA_MODELOS_OCR = CARPETA / "modelos" / "easyocr"
 RUTA_MODELOS_OCR.mkdir(parents=True, exist_ok=True)
 
-# Usar hasta dos hilos de CPU para el OCR.
+# usa hasta dos hilos de cpu para leer las patentes
 torch.set_num_threads(min(2, cpu_count() or 1))
 lector = easyocr.Reader(
     ["en"],
@@ -29,7 +29,6 @@ lector = easyocr.Reader(
     download_enabled=True
 )
 
-
 FORMATOS = {4: "MODERNA", 2: "ANTIGUA"}
 NUMERO_A_LETRA = str.maketrans("0123568", "OIZBSGB")
 LETRA_A_NUMERO = str.maketrans("ODQCILTZSBG", "00001112586")
@@ -38,8 +37,7 @@ LETRAS_PATENTE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 NUMEROS_PATENTE = "0123456789"
 CARACTERES_PATENTE = LETRAS_PATENTE + NUMEROS_PATENTE
 SUFIJOS_RUIDO = ("CHILE", "CH1LE", "CHLE", "WILE", "CHIL", "HILE", "CHALE", "CHXLE", "CHLLE")
-PALABRAS_RUIDO = set(SUFIJOS_RUIDO) | {"CHI", "ILE"}
-
+PALABRAS_RUIDO = set(SUFIJOS_RUIDO + ("CHI", "ILE"))
 
 def cargar_foto(ruta):
     ruta = Path(ruta)
@@ -60,50 +58,67 @@ def cargar_foto(ruta):
     except (OSError, ValueError):
         return None
 
-
 def formatear_patente(patente):
     return f"{patente[:2]} {patente[2:4]}-{patente[4:]}"
 
-
 def limpiar_texto_ocr(texto):
     bloques = re.findall(r"[A-Z0-9]+", texto.upper())
-    limpio = "".join(bloque for bloque in bloques if bloque not in PALABRAS_RUIDO)
+    bloques_utiles = []
+    for bloque in bloques:
+        if bloque not in PALABRAS_RUIDO:
+            bloques_utiles.append(bloque)
+
+    # el texto bajo la patente puede quedar pegado a los caracteres
+    limpio = "".join(bloques_utiles)
     for palabra in SUFIJOS_RUIDO:
         if len(limpio) >= 6 + len(palabra) and limpio.endswith(palabra):
             limpio = limpio[:-len(palabra)]
             break
     return limpio
 
-
 def interpretar_lectura(texto):
-    # Un remache puede aparecer entre los bloques de la patente.
     limpio = limpiar_texto_ocr(texto)
 
     candidatas = []
-    for letras, tipo in FORMATOS.items():
+    for cantidad_letras, tipo in FORMATOS.items():
         candidata = limpio
-        if len(candidata) == 7 and candidata[letras] in "0OQD":
-            candidata = candidata[:letras] + candidata[letras + 1:]
+        # si hay un caracter extra entre las letras y los numeros puede ser un remache
+        if len(candidata) == 7 and candidata[cantidad_letras] in "0OQD":
+            candidata = candidata[:cantidad_letras] + candidata[cantidad_letras + 1:]
         if len(candidata) != 6:
             continue
-        prefijo, sufijo = candidata[:letras], candidata[letras:]
-        if prefijo.isalpha() and sufijo.isdigit():
+
+        letras = candidata[:cantidad_letras]
+        numeros = candidata[cantidad_letras:]
+        if letras.isalpha() and numeros.isdigit():
             return candidata, tipo, True
 
-        corregida = prefijo.translate(NUMERO_A_LETRA) + sufijo.translate(LETRA_A_NUMERO)
-        cambios = sum(a != b for a, b in zip(candidata, corregida))
-        if cambios == 1 and corregida[:letras].isalpha() and corregida[letras:].isdigit():
+        letras_corregidas = letras.translate(NUMERO_A_LETRA)
+        numeros_corregidos = numeros.translate(LETRA_A_NUMERO)
+        corregida = letras_corregidas + numeros_corregidos
+        cambios = contar_diferencias(candidata, corregida)
+        if cambios == 1 and letras_corregidas.isalpha() and numeros_corregidos.isdigit():
             candidatas.append((corregida, tipo, False))
 
     if len(candidatas) == 1:
         return candidatas[0]
     return "", "", False
 
+def contar_diferencias(texto_a, texto_b):
+    diferencias = 0
+    for caracter_a, caracter_b in zip(texto_a, texto_b):
+        if caracter_a != caracter_b:
+            diferencias += 1
+    return diferencias
 
 def ordenar_esquinas(esquinas):
-    # El contorno ya viene en orden circular. Ubicar primero el lado largo superior.
     puntos = esquinas.reshape(4, 2).astype(np.float32)
-    lados = [np.linalg.norm(puntos[i] - puntos[(i + 1) % 4]) for i in range(4)]
+    lados = []
+    for indice in range(4):
+        siguiente = (indice + 1) % 4
+        lados.append(np.linalg.norm(puntos[indice] - puntos[siguiente]))
+
+    # deja primero el lado largo de arriba y ordena las esquinas de izquierda a derecha
     if lados[1] + lados[3] > lados[0] + lados[2]:
         puntos = np.roll(puntos, -1, axis=0)
         lados = lados[1:] + lados[:1]
@@ -113,9 +128,8 @@ def ordenar_esquinas(esquinas):
         puntos = puntos[[1, 0, 3, 2]]
     return puntos, max(lados[0], lados[2]), max(lados[1], lados[3])
 
-
 def buscar_borde_patente(recorte):
-    # Buscar el borde en una copia pequena y devolverlo en coordenadas originales.
+    # busca el borde en una copia pequeña y devuelve las esquinas en la imagen original
     if recorte.size == 0:
         return None
 
@@ -125,13 +139,14 @@ def buscar_borde_patente(recorte):
     umbral, clara = cv2.threshold(gris, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, brillante = cv2.threshold(gris, min(250, umbral * 1.2), 255, cv2.THRESH_BINARY)
     bordes = cv2.Canny(gris, 40, 120)
-    kernel = np.ones((3, 3), np.uint8)
+    cuadro = np.ones((3, 3), np.uint8)
     alto_vista, ancho_vista = gris.shape
     mejor_placa = None
     mejor_area = 0
 
     for mascara in (clara, bordes, brillante):
-        cerrada = cv2.morphologyEx(mascara, cv2.MORPH_CLOSE, kernel)
+        # cierra espacios pequeños para poder encontrar el contorno completo
+        cerrada = cv2.morphologyEx(mascara, cv2.MORPH_CLOSE, cuadro)
         contornos, _ = cv2.findContours(cerrada, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         for contorno in contornos:
             area = cv2.contourArea(contorno) / gris.size
@@ -159,18 +174,16 @@ def buscar_borde_patente(recorte):
     puntos, ancho, alto = mejor_placa
     return puntos / escala, round(ancho / escala), round(alto / escala)
 
-
 def estimar_inclinacion(puntos):
     superior = puntos[1] - puntos[0]
     inferior = puntos[2] - puntos[3]
     angulo_superior = degrees(atan2(superior[1], superior[0]))
     angulo_inferior = degrees(atan2(inferior[1], inferior[0]))
     angulo = (angulo_superior + angulo_inferior) / 2
-    # Una diferencia grande entre los bordes requiere corregir perspectiva.
+    # si los bordes tienen angulos muy distintos hace falta corregir la perspectiva
     if abs(angulo_superior - angulo_inferior) <= 10 and 3 <= abs(angulo) <= 45:
         return angulo
     return None
-
 
 def corregir_perspectiva(recorte, borde=None):
     if borde is None:
@@ -183,7 +196,6 @@ def corregir_perspectiva(recorte, borde=None):
     matriz = cv2.getPerspectiveTransform(puntos, destino)
     return cv2.warpPerspective(recorte, matriz, (ancho, alto))
 
-
 def recortar_con_margen(imagen, caja):
     x1, y1, x2, y2 = caja
     alto, ancho = imagen.shape[:2]
@@ -193,7 +205,6 @@ def recortar_con_margen(imagen, caja):
     arriba, abajo = max(0, y1 - margen_y), min(alto, y2 + margen_y)
     return imagen[arriba:abajo, izquierda:derecha]
 
-
 def girar_imagen_ampliada(imagen, angulo):
     alto, ancho = imagen.shape[:2]
     matriz = cv2.getRotationMatrix2D((ancho / 2, alto / 2), angulo, 1)
@@ -201,26 +212,22 @@ def girar_imagen_ampliada(imagen, angulo):
     ancho_girado = ceil(ancho * coseno + alto * seno)
     alto_girado = ceil(ancho * seno + alto * coseno)
 
-    # Ampliar el lienzo para conservar la imagen completa al girarla.
+    # agrega espacio alrededor para conservar toda la imagen al girarla
     matriz[0, 2] += (ancho_girado - ancho) / 2
     matriz[1, 2] += (alto_girado - alto) / 2
     girada = cv2.warpAffine(imagen, matriz, (ancho_girado, alto_girado))
     return girada, matriz
 
-
 def girar_recorte(recorte, angulo):
     girada, _ = girar_imagen_ampliada(recorte, angulo)
     return girada
 
-
 def preprocesar_imagen(imagen):
-    """
-    Amplia el recorte y mejora el contraste para facilitar la lectura.
-    """
     if imagen is None or imagen.size == 0:
         return None
 
     alto, ancho = imagen.shape[:2]
+    # agranda los recortes pequeños y limita el tamaño de los grandes
     escala = min(max(2.0, 180 / alto), 480 / alto, 1000 / ancho)
 
     imagen = cv2.resize(
@@ -241,17 +248,13 @@ def preprocesar_imagen(imagen):
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     return clahe.apply(suavizado)
 
-
 def generar_variantes_ocr(imagen, realce_nitidez=False):
-    """
-    Genera versiones con diferentes niveles de contraste y umbralizacion.
-    """
     mejorada = preprocesar_imagen(imagen)
     if mejorada is None:
         return []
 
     if realce_nitidez:
-        # Resaltar trazos en ambos ejes para fotos con desenfoque de movimiento.
+        # refuerza los trazos verticales y horizontales en fotos borrosas
         vertical = cv2.addWeighted(mejorada, 2.5, cv2.GaussianBlur(mejorada, (1, 9), 0), -1.5, 0)
         horizontal = cv2.addWeighted(mejorada, 2.5, cv2.GaussianBlur(mejorada, (9, 1), 0), -1.5, 0)
         _, binaria = cv2.threshold(vertical, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -272,61 +275,55 @@ def generar_variantes_ocr(imagen, realce_nitidez=False):
         11
     )
 
-    # Variante 5: imagen CLAHE con realce de nitidez (unsharp mask)
-    # Ayuda a distinguir caracteres con trazos finos como W vs H
-    suavizado_gs = cv2.GaussianBlur(mejorada, (0, 0), 2.0)
-    nitida = cv2.addWeighted(mejorada, 1.8, suavizado_gs, -0.8, 0)
+    # resta una copia borrosa para que destaquen los bordes de las letras
+    borrosa = cv2.GaussianBlur(mejorada, (0, 0), 2.0)
+    nitida = cv2.addWeighted(mejorada, 1.8, borrosa, -0.8, 0)
 
     return [mejorada, otsu, nitida, adaptativa, otsu_invertida]
 
-
 def _obtener_lecturas_linea(salida_ocr, alto_img=None):
-    """
-    Une fragmentos que pertenecen a una misma linea, sin mezclar
-    detecciones que EasyOCR ubico en alturas diferentes.
-    Descarta palabras de ruido (CHILE, marcas de portapatente) y
-    detecciones situadas en el tercio inferior del recorte.
-    """
     detecciones = []
 
-    for item in salida_ocr:
-        if not isinstance(item, (list, tuple)) or len(item) < 3:
+    for lectura in salida_ocr:
+        if not isinstance(lectura, (list, tuple)) or len(lectura) < 3:
             continue
 
-        bbox, texto_item, confianza = item
-        texto_item = str(texto_item).strip()
-        limpio = re.sub(r"[^A-Z0-9]", "", texto_item.upper())
+        caja, texto, confianza = lectura
+        texto = str(texto).strip()
+        limpio = re.sub(r"[^A-Z0-9]", "", texto.upper())
 
         if not limpio or limpio in PALABRAS_RUIDO:
             continue
 
         try:
-            centro_x = sum(float(p[0]) for p in bbox) / len(bbox)
-            centro_y = sum(float(p[1]) for p in bbox) / len(bbox)
-            alto = max(float(p[1]) for p in bbox) - min(float(p[1]) for p in bbox)
+            posiciones_x = [float(punto[0]) for punto in caja]
+            posiciones_y = [float(punto[1]) for punto in caja]
+            centro_x = sum(posiciones_x) / len(posiciones_x)
+            centro_y = sum(posiciones_y) / len(posiciones_y)
+            alto = max(posiciones_y) - min(posiciones_y)
         except (IndexError, TypeError, ValueError):
             continue
 
-        # Si tenemos la altura del recorte, descartar textos que esten en la parte inferior
-        # y de baja altura (texto 'CHILE' o marcas del portapatente)
+        # descarta el texto pequeño de abajo como chile o la marca del marco
         if alto_img is not None and alto_img > 0:
-            rel_y = centro_y / float(alto_img)
-            rel_h = alto / float(alto_img)
-            if rel_y > 0.68 and rel_h < 0.35:
+            posicion_vertical = centro_y / float(alto_img)
+            alto_relativo = alto / float(alto_img)
+            if posicion_vertical > 0.68 and alto_relativo < 0.35:
                 continue
 
         detecciones.append({
             "x": centro_x,
             "y": centro_y,
             "alto": max(alto, 1.0),
-            "texto": texto_item,
+            "texto": texto,
             "confianza": float(confianza)
         })
 
     if not detecciones:
         return []
 
-    detecciones.sort(key=lambda d: d["y"])
+    # junta los textos que estan a una altura parecida
+    detecciones.sort(key=lambda fragmento: fragmento["y"])
     lineas = []
 
     for deteccion in detecciones:
@@ -357,7 +354,6 @@ def _obtener_lecturas_linea(salida_ocr, alto_img=None):
 
     return lecturas
 
-
 def leer_lineas_ocr(variante):
     salida = lector.readtext(
         variante,
@@ -367,15 +363,13 @@ def leer_lineas_ocr(variante):
     )
     return _obtener_lecturas_linea(salida, variante.shape[0])
 
-
 def leer_fila_ocr(variante, caracteres=CARACTERES_PATENTE):
-    # La imagen ya contiene una sola linea. Leerla completa sin buscar cajas de texto.
+    # lee una sola linea completa sin volver a buscar cajas de texto
     salida = lector.recognize(variante, allowlist=caracteres, detail=1)
     return [(texto, float(confianza)) for _, texto, confianza in salida]
 
-
 def contar_alternativas_largas(lecturas, votos):
-    # Un texto con un caracter extra puede revelar una discrepancia.
+    # un caracter extra al principio o al final puede esconder otra patente posible
     candidatas = set()
     for texto, confianza in lecturas:
         limpio = limpiar_texto_ocr(texto)
@@ -389,21 +383,30 @@ def contar_alternativas_largas(lecturas, votos):
                 candidatas.add(patente)
     votos.update(candidatas)
 
+def patente_en_texto(patente, texto):
+    # busca cada caracter despues del anterior y permite caracteres extra entre ellos
+    inicio = 0
+    for caracter in patente:
+        posicion = texto.find(caracter, inicio)
+        if posicion == -1:
+            return False
+        inicio = posicion + 1
+    return True
 
 def recuperar_lectura_larga(imagen, textos_largos, patente_directa="", votos_largos=None):
-    if patente_directa:
-        patron = ".*".join(patente_directa)
-        if not any(re.search(patron, original) for original in textos_largos):
-            return None
+    if patente_directa and not any(patente_en_texto(patente_directa, texto) for texto in textos_largos):
+        return None
 
     alto, ancho = imagen.shape[:2]
     lecturas = {}
-    # Centrar el OCR en los caracteres y reducir el ruido de los bordes.
-    for margen_superior, margen_inferior, margen_lateral in ((0.12, 0.16, 0.06), (0.20, 0.23, 0.05)):
-        recorte = imagen[
-            int(alto * margen_superior):round(alto * (1 - margen_inferior)),
-            int(ancho * margen_lateral):round(ancho * (1 - margen_lateral))
-        ]
+    # prueba dos recortes mas ajustados para quitar el texto cercano a los bordes
+    margenes = ((0.12, 0.16, 0.06), (0.20, 0.23, 0.05))
+    for margen_superior, margen_inferior, margen_lateral in margenes:
+        arriba = int(alto * margen_superior)
+        abajo = round(alto * (1 - margen_inferior))
+        izquierda = int(ancho * margen_lateral)
+        derecha = round(ancho * (1 - margen_lateral))
+        recorte = imagen[arriba:abajo, izquierda:derecha]
         for variante in generar_variantes_ocr(recorte)[:3]:
             candidatas = {}
             lecturas_variante = leer_lineas_ocr(variante)
@@ -413,18 +416,18 @@ def recuperar_lectura_larga(imagen, textos_largos, patente_directa="", votos_lar
                 patente, tipo, directa = interpretar_lectura(texto)
                 if confianza < CONFIANZA_MINIMA or not directa or patente != limpiar_texto_ocr(texto):
                     continue
-                # Solo aceptar caracteres que ya estaban en una lectura larga, en el mismo orden.
-                patron = ".*".join(patente)
-                if any(re.search(patron, original) for original in textos_largos):
+                if any(patente_en_texto(patente, original) for original in textos_largos):
                     if patente_directa and patente != patente_directa:
                         return None
                     candidatas[patente] = max(candidatas.get(patente, (0, tipo)), (confianza, tipo))
 
             for patente, (confianza, tipo) in candidatas.items():
-                datos = lecturas.setdefault(patente, {
-                    "patente": patente, "tipo": tipo, "confianza": 0,
-                    "votos": 0, "directa": True
-                })
+                if patente not in lecturas:
+                    lecturas[patente] = {
+                        "patente": patente, "tipo": tipo, "confianza": 0,
+                        "votos": 0, "directa": True
+                    }
+                datos = lecturas[patente]
                 datos["votos"] += 1
                 datos["confianza"] = max(datos["confianza"], confianza)
                 if len(lecturas) > 1:
@@ -436,9 +439,7 @@ def recuperar_lectura_larga(imagen, textos_largos, patente_directa="", votos_lar
             return datos
     return None
 
-
 def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
-    # Cada variante aporta como maximo un voto. Las dos primeras suelen bastar.
     lecturas = {}
     textos_largos = {}
     votos_largos: Counter[str] = Counter()
@@ -448,6 +449,7 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
 
     for variante in generar_variantes_ocr(imagen, realce_nitidez):
         mejor = None
+        mejor_prioridad = None
         lecturas_variante = leer_variante(variante)
         contar_alternativas_largas(lecturas_variante, votos_largos)
         for texto, confianza in lecturas_variante:
@@ -461,8 +463,13 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
                 limpio = limpiar_texto_ocr(texto)
                 if len(limpio) > 6 and confianza > textos_largos.get(limpio, (0, ""))[0]:
                     textos_largos[limpio] = (confianza, texto)
-            if patente and (mejor is None or (directa, confianza) > (mejor[4], mejor[1])):
+                continue
+
+            # cada variante aporta un voto y se prefiere la lectura sin cambios
+            prioridad = (directa, confianza)
+            if mejor_prioridad is None or prioridad > mejor_prioridad:
                 mejor = (texto, confianza, patente, tipo, directa)
+                mejor_prioridad = prioridad
 
         if mejor is None:
             continue
@@ -479,7 +486,8 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
         if confianza > datos["confianza"]:
             datos["texto_ocr"], datos["confianza"] = texto, confianza
 
-        if len(lecturas) == 1 and datos["votos"] >= 2 and datos["directa"] and datos["confianza"] >= CONFIANZA_MINIMA:
+        if (len(lecturas) == 1 and datos["votos"] >= 2 and datos["directa"]
+                and datos["confianza"] >= CONFIANZA_MINIMA):
             break
 
     datos = max(lecturas.values(), key=lambda item: (item["votos"], item["directa"], item["confianza"]), default=None)
@@ -497,13 +505,16 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
 
     if motivo and textos_largos and not (solo_fila or realce_nitidez):
         directas = [patente for patente, datos_lectura in lecturas.items() if datos_lectura["directa"]]
-        # La relectura no puede confirmar una patente si ya hay dos lecturas directas distintas.
+        # si dos lecturas directas discrepan se conserva la duda
         recuperada = None
         if len(directas) <= 1:
             recuperada = recuperar_lectura_larga(imagen, textos_largos, directas[0] if directas else "", votos_largos)
         if recuperada:
-            patron = ".*".join(recuperada["patente"])
-            _, texto = max(datos_texto for original, datos_texto in textos_largos.items() if re.search(patron, original))
+            textos_compatibles = []
+            for original, datos_texto in textos_largos.items():
+                if patente_en_texto(recuperada["patente"], original):
+                    textos_compatibles.append(datos_texto)
+            _, texto = max(textos_compatibles)
             recuperada.update({
                 "texto_ocr": texto, "estado": "LEIDA",
                 "motivo": "Patente confirmada al releer el recorte con caracteres sobrantes"
@@ -519,28 +530,33 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
     datos["motivo"] = motivo
     return datos
 
-
 def leer_patente_por_grupos(imagen, tipo):
-    cantidad_letras = next((cantidad for cantidad, formato in FORMATOS.items() if formato == tipo), 0)
+    cantidad_letras = 0
+    for cantidad, formato in FORMATOS.items():
+        if formato == tipo:
+            cantidad_letras = cantidad
+            break
     if not cantidad_letras:
         return None
 
     alto, ancho = imagen.shape[:2]
-    fila = imagen[round(alto * 0.06):round(alto * 0.8), round(ancho * 0.025):round(ancho * 0.975)]
+    arriba, abajo = round(alto * 0.06), round(alto * 0.8)
+    izquierda, derecha = round(ancho * 0.025), round(ancho * 0.975)
+    fila = imagen[arriba:abajo, izquierda:derecha]
     variantes = generar_variantes_ocr(fila)[:3]
     if not variantes or variantes[0].shape[1] < 30:
         return None
 
-    # Buscar una columna con pocos trazos cerca del limite esperado entre letras y numeros.
+    # busca una columna con pocos trazos cerca de la separacion entre letras y numeros
     gris = variantes[0]
     ancho = gris.shape[1]
     _, trazos = cv2.threshold(gris, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    perfil = np.count_nonzero(trazos, axis=0).astype(np.float32)
-    perfil = cv2.blur(perfil.reshape(1, -1), (5, 1))[0]
+    trazos_por_columna = np.count_nonzero(trazos, axis=0).astype(np.float32)
+    trazos_por_columna = cv2.blur(trazos_por_columna.reshape(1, -1), (5, 1))[0]
     centro = ancho * cantidad_letras / 6
     columnas = range(round(centro - ancho * 0.09), round(centro + ancho * 0.09))
-    corte = min(columnas, key=lambda columna: (perfil[columna], abs(columna - centro)))
-    # Saltar el remache o el punto que suele separar los dos grupos.
+    corte = min(columnas, key=lambda columna: (trazos_por_columna[columna], abs(columna - centro)))
+    # deja un margen para saltar el punto o remache entre ambos grupos
     inicio_numeros = corte + round(ancho * 0.0375)
 
     votos: Counter[str] = Counter()
@@ -570,13 +586,12 @@ def leer_patente_por_grupos(imagen, tipo):
         "motivo": "Patente confirmada al leer letras y numeros por separado"
     }
 
-
 def leer_patente_rectificada(imagen):
     lectura = leer_patente(imagen)
     if lectura["estado"] == "LEIDA":
         return lectura
 
-    # Conservar todo el ancho y quitar la banda inferior donde suele decir CHILE.
+    # corta la parte de abajo donde suele decir chile
     alto = imagen.shape[0]
     fila = leer_patente(imagen[:round(alto * 0.8), :], solo_fila=True)
     contradice = (lectura["patente"] and lectura["patente"] != fila["patente"]
@@ -585,9 +600,11 @@ def leer_patente_rectificada(imagen):
         fila["motivo"] = "Patente confirmada al releer solo la fila principal"
         return fila
 
-    # Los grupos deben respaldar una lectura completa con confianza suficiente.
-    candidatas = {datos["patente"]: datos["tipo"] for datos in (lectura, fila)
-                  if datos.get("directa") and datos["confianza"] >= CONFIANZA_MINIMA}
+    # la lectura por grupos debe coincidir con una lectura completa
+    candidatas = {}
+    for datos in (lectura, fila):
+        if datos.get("directa") and datos["confianza"] >= CONFIANZA_MINIMA:
+            candidatas[datos["patente"]] = datos["tipo"]
     if len(candidatas) == 1:
         patente, tipo = next(iter(candidatas.items()))
         grupos = leer_patente_por_grupos(imagen, tipo)
@@ -595,16 +612,17 @@ def leer_patente_rectificada(imagen):
             return grupos
     return lectura
 
-
 def releer_recorte(recorte, recorte_ampliado, intentar_nitidez=False):
     confirmadas = []
     variantes = []
     borde = buscar_borde_patente(recorte_ampliado)
     if borde is not None:
         estimada = estimar_inclinacion(borde[0])
+        # evita repetir un giro parecido al de 15 grados
         if estimada is not None and abs(abs(estimada) - 15) > 2:
             grados = f"{estimada:+.1f}".replace(".", ",")
-            variantes.append((girar_recorte(recorte, estimada), f"Recorte enderezado {grados} grados segun sus bordes", False))
+            motivo = f"Recorte enderezado {grados} grados segun sus bordes"
+            variantes.append((girar_recorte(recorte, estimada), motivo, False))
     for angulo in (-15, 15):
         variantes.append((girar_recorte(recorte, angulo), f"Recorte girado {angulo:+d} grados", False))
     if borde is not None:
@@ -629,9 +647,7 @@ def releer_recorte(recorte, recorte_ampliado, intentar_nitidez=False):
             return lectura
     return None
 
-
 def elegir_lectura(recortes, imagen=None, rectificados=False):
-    """Devuelve la mejor lectura entre los recortes de una foto."""
     mejor = None
     mejor_prioridad = None
     mejor_recorte = None
@@ -640,6 +656,7 @@ def elegir_lectura(recortes, imagen=None, rectificados=False):
             continue
         lectura = leer_patente_rectificada(recorte) if rectificados else leer_patente(recorte)
         tiene_patente = bool(lectura["patente"])
+        # primero importa si la lectura se confirmo y luego cuantos votos tiene
         prioridad = (
             lectura["estado"] == "LEIDA",
             tiene_patente,
@@ -653,31 +670,32 @@ def elegir_lectura(recortes, imagen=None, rectificados=False):
             mejor_prioridad = prioridad
             mejor_recorte = recorte
 
-    if imagen is not None and mejor is not None and mejor_recorte is not None:
-        lectura, caja, confianza_yolo = mejor
-        if lectura["estado"] != "LEIDA":
-            recuperada = releer_recorte(
-                mejor_recorte, recortar_con_margen(imagen, caja),
-                intentar_nitidez=lectura["estado"] == "ILEGIBLE"
-            )
-            if recuperada is not None:
-                alternativa = next((patente for patente in lectura.get("alternativas_largas", [])
-                                    if sum(a != b for a, b in zip(patente, recuperada["patente"])) == 1), "")
-                if alternativa:
-                    recuperada["estado"] = "LECTURA NO CONFIRMADA"
-                    recuperada["motivo"] += (
-                        f". La relectura discrepa de {formatear_patente(alternativa)}, "
-                        "otra candidata repetida en el recorte original"
-                    )
-                return recuperada, caja, confianza_yolo
-    return mejor
+    if imagen is None or mejor is None or mejor_recorte is None:
+        return mejor
 
+    lectura, caja, confianza_yolo = mejor
+    if lectura["estado"] == "LEIDA":
+        return mejor
+
+    recorte_ampliado = recortar_con_margen(imagen, caja)
+    recuperada = releer_recorte(
+        mejor_recorte, recorte_ampliado, intentar_nitidez=lectura["estado"] == "ILEGIBLE"
+    )
+    if recuperada is None:
+        return mejor
+
+    # conserva la duda si el recorte original respalda otra patente parecida
+    for alternativa in lectura.get("alternativas_largas", []):
+        if contar_diferencias(alternativa, recuperada["patente"]) == 1:
+            recuperada["estado"] = "LECTURA NO CONFIRMADA"
+            recuperada["motivo"] += (
+                f". La relectura discrepa de {formatear_patente(alternativa)}, "
+                "otra candidata repetida en el recorte original"
+            )
+            break
+    return recuperada, caja, confianza_yolo
 
 def probar_con_foto():
-    """
-    Permite seleccionar una foto desde el PC, detecta la patente con best.pt,
-    la recorta y la lee con EasyOCR.
-    """
     ruta_modelo = CARPETA / "modelos" / "best.pt"
     if not ruta_modelo.is_file():
         print(f"Error: No se encontro el modelo en {ruta_modelo}")
@@ -717,10 +735,10 @@ def probar_con_foto():
     cajas_xyxy = []
     confianzas_yolo = []
 
-    boxes = getattr(resultado, "boxes", None)
-    if boxes is not None and len(boxes) > 0:
-        cajas_xyxy = boxes.xyxy.tolist()
-        confianzas_yolo = boxes.conf.tolist()
+    cajas = getattr(resultado, "boxes", None)
+    if cajas is not None and len(cajas) > 0:
+        cajas_xyxy = cajas.xyxy.tolist()
+        confianzas_yolo = cajas.conf.tolist()
 
     imagen_anotada = imagen.copy()
     alto_img, ancho_img = imagen.shape[:2]
@@ -733,7 +751,8 @@ def probar_con_foto():
         conf = lectura["confianza"]
         if texto:
             texto_formato = formatear_patente(texto)
-            print(f"-> Patente leida: {texto_formato} (Confianza OCR: {conf * 100:.1f}%)")
+            porcentaje_ocr = f"{conf * 100:.1f}".replace(".", ",")
+            print(f"-> Patente leida: {texto_formato} (Confianza OCR: {porcentaje_ocr} %)")
         else:
             print("-> No se pudo extraer texto alfanumerico.")
     else:
@@ -754,11 +773,13 @@ def probar_con_foto():
 
         print("\n--- Patente seleccionada ---")
         print(f"Coordenadas: ({x1}, {y1}) a ({x2}, {y2})")
-        print(f"Confianza YOLO: {conf_yolo * 100:.1f}%")
+        porcentaje_yolo = f"{conf_yolo * 100:.1f}".replace(".", ",")
+        print(f"Confianza YOLO: {porcentaje_yolo} %")
         if texto:
             texto_formato = formatear_patente(texto)
             print(f"Texto reconocido (OCR): {texto_formato}")
-            print(f"Confianza promedio OCR: {conf_ocr * 100:.1f}%")
+            porcentaje_ocr = f"{conf_ocr * 100:.1f}".replace(".", ",")
+            print(f"Confianza promedio OCR: {porcentaje_ocr} %")
             etiqueta = f"{texto_formato} ({conf_ocr * 100:.0f}%)"
         else:
             print("Texto reconocido (OCR): No se reconocio texto legible.")
@@ -776,7 +797,6 @@ def probar_con_foto():
             cv2.LINE_AA
         )
 
-    # Guardar copia con las anotaciones en runs/pruebas
     carpeta_runs = CARPETA / "runs" / "pruebas"
     carpeta_runs.mkdir(parents=True, exist_ok=True)
     nombre = Path(archivo).name
@@ -786,7 +806,6 @@ def probar_con_foto():
     cv2.imwrite(str(ruta_guardado), imagen_anotada)
     print(f"\nResultado guardado en: {ruta_guardado}")
 
-    # Mostrar ventana interactiva
     try:
         titulo_ventana = "Prueba de Lector - Presiona cualquier tecla para cerrar"
         cv2.namedWindow(titulo_ventana, cv2.WINDOW_NORMAL)
@@ -797,7 +816,6 @@ def probar_con_foto():
         cv2.destroyAllWindows()
     except Exception as e:
         print(f"Aviso al mostrar ventana interactiva: {e}")
-
 
 if __name__ == "__main__":
     print("Iniciando prueba interactiva con modelos/best.pt...")
