@@ -1,7 +1,7 @@
 # Lee los caracteres de la patente mediante EasyOCR
 
 from collections import Counter
-from math import atan2, ceil, degrees
+from math import atan2, ceil, degrees, pi
 from os import cpu_count
 from pathlib import Path
 import re
@@ -184,6 +184,90 @@ def estimar_inclinacion(puntos):
     if abs(angulo_superior - angulo_inferior) <= 10 and 3 <= abs(angulo) <= 45:
         return angulo
     return None
+
+def estimar_inclinacion_por_lineas(recorte):
+    if recorte.size == 0:
+        return None
+
+    escala = 600 / max(recorte.shape[:2])
+    vista = cv2.resize(recorte, None, fx=escala, fy=escala, interpolation=cv2.INTER_AREA)
+    gris = cv2.GaussianBlur(cv2.cvtColor(vista, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    alto, ancho = gris.shape
+    bordes = cv2.Canny(gris, 40, 120)
+    lineas = cv2.HoughLinesP(bordes, 1, pi / 180, max(15, round(ancho * 0.18)),
+                            minLineLength=round(ancho * 0.30), maxLineGap=round(ancho * 0.05))
+    if lineas is None:
+        return None
+
+    superiores = []
+    inferiores = []
+    centro_x = ancho / 2
+    for coordenadas in lineas[:, 0]:
+        x1, y1, x2, y2 = map(int, coordenadas)
+        if x1 > x2:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+        if x1 == x2 or not x1 <= centro_x <= x2:
+            continue
+
+        angulo = degrees(atan2(y2 - y1, x2 - x1))
+        if abs(angulo) > 45:
+            continue
+
+        # mide la altura de la linea en el centro de la foto para comparar ambos bordes
+        centro_y = y1 + (y2 - y1) * (centro_x - x1) / (x2 - x1)
+        datos = (x1, x2, centro_y, angulo)
+        if alto * 0.18 <= centro_y <= alto * 0.38:
+            superiores.append(datos)
+        elif alto * 0.60 <= centro_y <= alto * 0.84:
+            inferiores.append(datos)
+
+    mejor_angulo = None
+    mejor_tramo = 0.0
+    for inicio, fin, arriba, angulo in superiores:
+        for otro_inicio, otro_fin, abajo, otro_angulo in inferiores:
+            tramo_comun = min(fin, otro_fin) - max(inicio, otro_inicio)
+            if (tramo_comun >= ancho * 0.28 and tramo_comun > mejor_tramo
+                    and alto * 0.23 <= abajo - arriba <= alto * 0.52
+                    and abs(angulo - otro_angulo) <= 6):
+                # usa el borde superior y comprueba que el inferior siga un angulo parecido
+                mejor_tramo = tramo_comun
+                mejor_angulo = round(angulo)
+    return mejor_angulo
+
+def recortar_patente_por_lineas(recorte):
+    angulo = estimar_inclinacion_por_lineas(recorte)
+    if angulo is None:
+        return None
+
+    girada = girar_recorte(recorte, angulo)
+    gris = cv2.cvtColor(girada, cv2.COLOR_BGR2GRAY)
+    alto, ancho = gris.shape
+    _, zona_clara = cv2.threshold(gris, 160, 255, cv2.THRESH_BINARY)
+    cuadro = np.ones((max(1, round(alto * 0.025)), max(1, round(ancho * 0.025))), np.uint8)
+    zona_clara = cv2.morphologyEx(zona_clara, cv2.MORPH_CLOSE, cuadro)
+    contornos, _ = cv2.findContours(zona_clara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    # busca la zona clara que cubre el centro del recorte girado
+    mejor_area = 0.0
+    mejor_caja = None
+    for contorno in contornos:
+        x, y, ancho_caja, alto_caja = cv2.boundingRect(contorno)
+        if (x < ancho / 2 < x + ancho_caja and y < alto / 2 < y + alto_caja
+                and ancho * 0.4 < ancho_caja < ancho * 0.9
+                and alto * 0.12 < alto_caja < alto * 0.5
+                and 1.3 < ancho_caja / alto_caja < 5.5):
+            area = cv2.contourArea(contorno)
+            if area > mejor_area:
+                mejor_caja = (x, y, ancho_caja, alto_caja)
+                mejor_area = area
+
+    if mejor_caja is None:
+        return None
+
+    x, y, ancho_caja, alto_caja = mejor_caja
+    # quita una franja pequeña arriba para dejar fuera el marco
+    arriba = y + round(alto_caja * 0.05)
+    return girada[arriba:y + alto_caja, x:x + ancho_caja]
 
 def corregir_perspectiva(recorte, borde=None):
     if borde is None:
@@ -530,13 +614,21 @@ def leer_patente(imagen, solo_fila=False, realce_nitidez=False):
     datos["motivo"] = motivo
     return datos
 
-def leer_patente_por_grupos(imagen, tipo):
+def buscar_separacion(trazos_por_columna, proporcion):
+    ancho = len(trazos_por_columna)
+    centro = ancho * proporcion
+    columnas = range(round(centro - ancho * 0.09), round(centro + ancho * 0.09))
+    return min(columnas, key=lambda columna: (trazos_por_columna[columna], abs(columna - centro)))
+
+def leer_patente_por_grupos(imagen, tipo, separar_letras=False, con_lineas=False, agregar_borde=True):
     cantidad_letras = 0
     for cantidad, formato in FORMATOS.items():
         if formato == tipo:
             cantidad_letras = cantidad
             break
     if not cantidad_letras:
+        return None
+    if separar_letras and cantidad_letras != 4:
         return None
 
     alto, ancho = imagen.shape[:2]
@@ -553,26 +645,45 @@ def leer_patente_por_grupos(imagen, tipo):
     _, trazos = cv2.threshold(gris, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     trazos_por_columna = np.count_nonzero(trazos, axis=0).astype(np.float32)
     trazos_por_columna = cv2.blur(trazos_por_columna.reshape(1, -1), (5, 1))[0]
-    centro = ancho * cantidad_letras / 6
-    columnas = range(round(centro - ancho * 0.09), round(centro + ancho * 0.09))
-    corte = min(columnas, key=lambda columna: (trazos_por_columna[columna], abs(columna - centro)))
+    if con_lineas:
+        # corta antes del remache que separa las letras de los numeros
+        corte = round(ancho * 0.65)
+    else:
+        corte = buscar_separacion(trazos_por_columna, cantidad_letras / 6)
     # deja un margen para saltar el punto o remache entre ambos grupos
-    inicio_numeros = corte + round(ancho * 0.0375)
+    espacio = round(ancho * 0.0375)
+    grupos = [(0, corte, LETRAS_PATENTE, cantidad_letras)]
+    if separar_letras:
+        corte_letras = buscar_separacion(trazos_por_columna, 1 / 3)
+        grupos = [(0, corte_letras, LETRAS_PATENTE, 2), (corte_letras + espacio, corte, LETRAS_PATENTE, 2)]
+    grupos.append((corte + espacio, ancho, NUMEROS_PATENTE, 6 - cantidad_letras))
 
     votos: Counter[str] = Counter()
     confianza = 0.0
+    texto_ocr = ""
     for variante in variantes:
-        letras = leer_fila_ocr(variante[:, :corte], LETRAS_PATENTE)
-        numeros = leer_fila_ocr(variante[:, inicio_numeros:], NUMEROS_PATENTE)
-        if not letras or not numeros:
-            continue
-        prefijo, confianza_letras = letras[0]
-        sufijo, confianza_numeros = numeros[0]
-        confianza_grupos = min(confianza_letras, confianza_numeros)
-        if (len(prefijo) == cantidad_letras and prefijo.isalpha()
-                and len(sufijo) == 6 - cantidad_letras and sufijo.isdigit()
-                and confianza_grupos >= CONFIANZA_MINIMA):
-            votos[prefijo + sufijo] += 1
+        partes = []
+        confianza_grupos = 1.0
+        for inicio, fin, caracteres, largo in grupos:
+            recorte = variante[:, inicio:fin]
+            if separar_letras and agregar_borde and (not con_lineas or inicio == 0):
+                # deja un borde blanco para que el ocr separe mejor los trazos
+                margen = round(recorte.shape[0] * 0.1)
+                recorte = cv2.copyMakeBorder(recorte, margen, margen, margen, margen,
+                                             cv2.BORDER_CONSTANT, value=255)
+            lecturas = leer_fila_ocr(recorte, caracteres)
+            if not lecturas:
+                break
+            texto, confianza_grupo = lecturas[0]
+            if (len(texto) != largo or confianza_grupo < CONFIANZA_MINIMA
+                    or any(caracter not in caracteres for caracter in texto)):
+                break
+            partes.append(texto)
+            confianza_grupos = min(confianza_grupos, confianza_grupo)
+
+        if len(partes) == len(grupos):
+            votos["".join(partes)] += 1
+            texto_ocr = " ".join(partes)
             confianza = max(confianza, confianza_grupos)
 
     if len(votos) != 1:
@@ -580,10 +691,13 @@ def leer_patente_por_grupos(imagen, tipo):
     patente, repeticiones = next(iter(votos.items()))
     if repeticiones < 2:
         return None
+    motivo = "Patente confirmada al leer letras y numeros por separado"
+    if separar_letras:
+        motivo = "Patente confirmada al leer los dos pares de letras y los numeros"
     return {
-        "patente": patente, "tipo": tipo, "texto_ocr": f"{patente[:cantidad_letras]} {patente[cantidad_letras:]}",
+        "patente": patente, "tipo": tipo, "texto_ocr": texto_ocr,
         "confianza": confianza, "votos": repeticiones, "directa": True, "estado": "LEIDA",
-        "motivo": "Patente confirmada al leer letras y numeros por separado"
+        "motivo": motivo
     }
 
 def leer_patente_rectificada(imagen):
@@ -602,17 +716,47 @@ def leer_patente_rectificada(imagen):
 
     # la lectura por grupos debe coincidir con una lectura completa
     candidatas = {}
+    votos_completos = 0
     for datos in (lectura, fila):
         if datos.get("directa") and datos["confianza"] >= CONFIANZA_MINIMA:
             candidatas[datos["patente"]] = datos["tipo"]
+            votos_completos += datos.get("votos", 0)
     if len(candidatas) == 1:
         patente, tipo = next(iter(candidatas.items()))
         grupos = leer_patente_por_grupos(imagen, tipo)
         if grupos is not None and grupos["patente"] == patente:
             return grupos
+        if tipo == "MODERNA":
+            pares = leer_patente_por_grupos(imagen, tipo, separar_letras=True)
+            if pares is not None:
+                # permite aclarar una letra si la lectura completa solo tuvo un voto
+                misma_patente = pares["patente"] == patente
+                aclara_letra = (votos_completos == 1 and pares["patente"][4:] == patente[4:]
+                                and contar_diferencias(pares["patente"], patente) == 1)
+                if misma_patente or aclara_letra:
+                    return pares
     return lectura
 
-def releer_recorte(recorte, recorte_ampliado, intentar_nitidez=False):
+def aclarar_giros_por_pares(rectificada, lectura_original, patentes):
+    original = lectura_original["patente"]
+    if (rectificada is None or lectura_original["tipo"] != "MODERNA" or not lectura_original.get("directa")
+            or lectura_original["confianza"] < CONFIANZA_MINIMA or original not in patentes):
+        return None
+
+    # intenta aclarar una sola letra cuando los giros coinciden en los numeros
+    primera, segunda = patentes
+    if primera[4:] != segunda[4:] or contar_diferencias(primera, segunda) != 1:
+        return None
+
+    pares = leer_patente_por_grupos(rectificada, "MODERNA", separar_letras=True, agregar_borde=False)
+    if pares is None or pares["patente"] != original:
+        return None
+
+    pares["numeros_confirmados_en_giros"] = True
+    pares["motivo"] = "Giros discrepantes. La lectura por pares coincide con el recorte original"
+    return pares
+
+def releer_recorte(recorte, recorte_ampliado, lectura_original):
     confirmadas = []
     variantes = []
     borde = buscar_borde_patente(recorte_ampliado)
@@ -625,14 +769,19 @@ def releer_recorte(recorte, recorte_ampliado, intentar_nitidez=False):
             variantes.append((girar_recorte(recorte, estimada), motivo, False))
     for angulo in (-15, 15):
         variantes.append((girar_recorte(recorte, angulo), f"Recorte girado {angulo:+d} grados", False))
+    rectificada = None
     if borde is not None:
         rectificada = corregir_perspectiva(recorte_ampliado, borde)
-        variantes.append((rectificada, "Recorte corregido por perspectiva", True))
+        if rectificada is not None:
+            variantes.append((rectificada, "Recorte corregido por perspectiva", True))
 
     for variante, metodo, corregida in variantes:
         lectura = leer_patente_rectificada(variante) if corregida else leer_patente(variante)
         if lectura["estado"] == "LEIDA":
             if confirmadas and confirmadas[0][0]["patente"] != lectura["patente"]:
+                if not corregida:
+                    patentes = (confirmadas[0][0]["patente"], lectura["patente"])
+                    return aclarar_giros_por_pares(rectificada, lectura_original, patentes)
                 return None
             confirmadas.append((lectura, metodo))
 
@@ -640,7 +789,19 @@ def releer_recorte(recorte, recorte_ampliado, intentar_nitidez=False):
         lectura, metodo = max(confirmadas, key=lambda intento: intento[0]["confianza"])
         lectura["motivo"] = ". ".join(filter(None, (metodo, lectura["motivo"])))
         return lectura
-    if intentar_nitidez:
+    patente_original = lectura_original["patente"]
+    if borde is None and patente_original and lectura_original["tipo"] == "MODERNA":
+        alineada = recortar_patente_por_lineas(recorte_ampliado)
+        if alineada is not None:
+            pares = leer_patente_por_grupos(alineada, "MODERNA", separar_letras=True, con_lineas=True)
+            if (pares is not None and pares["patente"][4:] == patente_original[4:]
+                    and contar_diferencias(pares["patente"], patente_original) <= 1):
+                # una lectura completa que discrepa deja la patente sin confirmar
+                completa = leer_patente(alineada, solo_fila=True)
+                if completa["estado"] != "LEIDA" or completa["patente"] == pares["patente"]:
+                    pares["motivo"] = "Recorte enderezado por dos bordes. " + pares["motivo"]
+                    return pares
+    if lectura_original["estado"] == "ILEGIBLE":
         lectura = leer_patente(recorte, realce_nitidez=True)
         if lectura["estado"] == "LEIDA":
             lectura["motivo"] = "Patente confirmada tras realzar la nitidez del recorte"
@@ -678,15 +839,17 @@ def elegir_lectura(recortes, imagen=None, rectificados=False):
         return mejor
 
     recorte_ampliado = recortar_con_margen(imagen, caja)
-    recuperada = releer_recorte(
-        mejor_recorte, recorte_ampliado, intentar_nitidez=lectura["estado"] == "ILEGIBLE"
-    )
+    recuperada = releer_recorte(mejor_recorte, recorte_ampliado, lectura)
     if recuperada is None:
         return mejor
 
     # conserva la duda si el recorte original respalda otra patente parecida
+    patente_recuperada = recuperada["patente"]
     for alternativa in lectura.get("alternativas_largas", []):
-        if contar_diferencias(alternativa, recuperada["patente"]) == 1:
+        if recuperada.get("numeros_confirmados_en_giros") and alternativa[4:] != patente_recuperada[4:]:
+            # el recorte original, los giros y los pares ya coinciden en los numeros
+            continue
+        if contar_diferencias(alternativa, patente_recuperada) == 1:
             recuperada["estado"] = "LECTURA NO CONFIRMADA"
             recuperada["motivo"] += (
                 f". La relectura discrepa de {formatear_patente(alternativa)}, "
